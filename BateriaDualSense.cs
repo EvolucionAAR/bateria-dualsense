@@ -1,0 +1,5861 @@
+// Batería DualSense - indicador de batería del control de PS5 en la bandeja de Windows.
+// Liviano: consulta cada 20 segundos. Doble clic en el ícono abre la ventana con todos los dispositivos.
+using System;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Text;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Threading.Tasks;
+using System.Collections.Generic;
+using System.Text;
+using System.Linq;
+using System.Net;
+using System.Text.RegularExpressions;
+using System.Windows.Forms;
+using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
+
+[assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
+[assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
+[assembly: System.Reflection.AssemblyVersion("2.8.0.0")]
+
+// ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
+static class Registro
+{
+    static readonly object bloqueo = new object();
+    static DateTime ultimo = DateTime.MinValue; static string ultimoTexto;
+    public static string Archivo { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaDualSense", "registro de errores.txt"); } }
+
+    public static void Error(string donde, Exception ex)
+    {
+        if (ex == null) return;
+        try
+        {
+            lock (bloqueo)
+            {
+                string texto = donde + ": " + ex.GetType().Name + " - " + ex.Message;
+                // No llenar el archivo con el mismo error repetido muchas veces por segundo
+                if (texto == ultimoTexto && (DateTime.Now - ultimo).TotalSeconds < 60) return;
+                ultimo = DateTime.Now; ultimoTexto = texto;
+                Directory.CreateDirectory(Path.GetDirectoryName(Archivo));
+                var fi = new FileInfo(Archivo);
+                if (fi.Exists && fi.Length > 300000) File.Delete(Archivo);   // no dejar que crezca sin límite
+                File.AppendAllText(Archivo, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + texto + Environment.NewLine + ex.StackTrace + Environment.NewLine + Environment.NewLine);
+            }
+        }
+        catch { }
+    }
+}
+
+static class Program
+{
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+
+    [STAThread]
+    static void Main()
+    {
+        bool nuevo;
+        bool actualizado = Array.IndexOf(Environment.GetCommandLineArgs(), "--actualizado") >= 0;
+        var m = new Mutex(true, "BateriaDualSense_InstanciaUnica", out nuevo);
+        // Recién actualizado: esperar a que la versión anterior termine de cerrarse
+        for (int i = 0; !nuevo && actualizado && i < 40; i++) { Thread.Sleep(250); try { nuevo = m.WaitOne(0); } catch (AbandonedMutexException) { nuevo = true; } }
+        using (m)
+        {
+            if (!nuevo) return; // ya está abierto
+            Actualizador.Limpiar();
+            try { SetProcessDPIAware(); } catch { }
+            // Nunca mostrar el cartel de error de Windows: si algo falla, el programa sigue funcionando
+            Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+            Application.ThreadException += (s, e) => Registro.Error("Ventana", e.Exception);
+            AppDomain.CurrentDomain.UnhandledException += (s, e) => Registro.Error("General", e.ExceptionObject as Exception);
+            Application.EnableVisualStyles();
+            Application.SetCompatibleTextRenderingDefault(false);
+            Application.Run(new AppBandeja());
+        }
+    }
+}
+class EstadoControl
+{
+    public bool Conectado;
+    public int Porcentaje;     // 0-100
+    public bool Cargando;
+    public bool Lleno;
+    public bool Bluetooth;
+    public bool Edge;
+    public string Puerto;      // "USB 3.0", "USB 2.0"...
+    public string Ruta, Clave, Nombre;
+    public byte[] Entrada;     // palancas y botones en esta lectura
+}
+
+// Categorías y pantallas de la ventana
+static class Cat
+{
+    public const int Todos = 0, Controles = 1, Auriculares = 2, Teclados = 3, Mouse = 4, Otros = 5, Config = 6, Agregar = 7, Detalle = 8, Prueba = 9, Juegos = 10, Botones = 11, Cargas = 12, Alcance = 13;
+}
+
+class Dispositivo
+{
+    public string Nombre;
+    public int Categoria;
+    public string Conexion;
+    public int Porcentaje;
+    public bool Cargando, Lleno;
+    public string Clave, Ruta;     // solo DualSense
+    public bool EsDualSense;
+    public string Restante;        // "Quedan ~3 h"
+}
+
+class AppBandeja : ApplicationContext
+{
+    const string NombreRun = "BateriaDualSense";
+    const string ClaveRun = @"Software\Microsoft\Windows\CurrentVersion\Run";
+    const string ClaveApp = @"Software\BateriaDualSense";
+
+    readonly NotifyIcon icono = new NotifyIcon();
+    readonly ContextMenuStrip menu = new ContextMenuStrip();
+    readonly ToolStripMenuItem itemEstado;
+    readonly System.Windows.Forms.Timer reloj = new System.Windows.Forms.Timer();
+    readonly TaskScheduler hiloUI;
+    IntPtr hIconActual = IntPtr.Zero;
+    bool ocupado;
+    DateTime inicioLectura;
+    string firmaIcono = "";
+    List<Dispositivo> ultimos = new List<Dispositivo>();
+    Ventana ventana;
+    EscuchaDispositivos escucha;
+    readonly System.Windows.Forms.Timer vigia = new System.Windows.Forms.Timer { Interval = 2000 };
+    readonly System.Windows.Forms.Timer microfono = new System.Windows.Forms.Timer { Interval = 40 };
+    int pidRecordado;
+
+    void Vigilar()
+    {
+        // ¿Empezó o terminó el modo noche?
+        bool noche = EsNoche();
+        if (noche != nocheAntes) { nocheAntes = noche; ReaplicarTodas(); }
+        RevisarPausa();
+        string nombre, ruta;
+        string exe = Juegos.Adelante(out nombre, out ruta);
+        if (!Juegos.EsJuegoPosible(exe)) exe = null;
+        if (exe == JuegoAdelante) return;
+        JuegoAdelante = exe;
+        foreach (var kv in seguimiento) if (kv.Value.Conectado) ReaplicarLuz(kv.Key);
+        AplicarGatillosJuego();
+
+        // Recordatorio: abriste un juego que ya jugaste con el control y tiene poca batería
+        if (exe != null && LeerInt("Recordatorio", 1) != 0)
+        {
+            JuegoInfo j;
+            Juegos.Cargar();
+            if (Juegos.Lista.TryGetValue(exe, out j) && j.Total >= 300)
+            {
+                int pid = 0;
+                try { foreach (var pr in System.Diagnostics.Process.GetProcessesByName(exe)) { pid = pr.Id; pr.Dispose(); break; } } catch { }
+                if (pid != pidRecordado)
+                {
+                    pidRecordado = pid;
+                    foreach (var kv in seguimiento)
+                        if (kv.Value.Conectado && !kv.Value.Cargando && kv.Value.Porcentaje < 30)
+                        {
+                            try { AvisoFlotante.Mostrar("Cargá el control antes de jugar", j.Nombre + " · el control tiene " + kv.Value.Porcentaje + "%.", 0); } catch { }
+                            break;
+                        }
+                }
+            }
+        }
+    }
+
+    // ---- Pausa para descansar: aviso tras muchas horas seguidas jugando ----
+    DateTime inicioSesion = DateTime.MinValue, ultimaActividadGlobal = DateTime.MinValue;
+    int pausasAvisadas;
+
+    void RevisarPausa()
+    {
+        int minutos = MinutosPausa();
+        var ahora = DateTime.Now;
+        // Si estuvo más de 10 min sin usar el control, la sesión empieza de nuevo
+        if (ultimaActividadGlobal == DateTime.MinValue || (ahora - ultimaActividadGlobal).TotalMinutes > 10) { inicioSesion = DateTime.MinValue; pausasAvisadas = 0; return; }
+        if (inicioSesion == DateTime.MinValue) inicioSesion = ultimaActividadGlobal;
+        if (minutos <= 0) return;
+        double jugados = (ahora - inicioSesion).TotalMinutes;
+        if (jugados >= minutos * (pausasAvisadas + 1))
+        {
+            pausasAvisadas++;
+            try { AvisoFlotante.Mostrar("Llevás " + Juegos.Horas((int)jugados * 60) + " jugando", "¿Una pausa? Estirate y tomá un poco de agua.", 3); } catch { }
+        }
+    }
+
+    // Minutos entre avisos de pausa (0 = apagado). Antes se guardaba en horas.
+    public static int MinutosPausa()
+    {
+        if (LeerInt("PausaActiva", -1) == 0) return 0;
+        int m = LeerInt("PausaMin", -1);
+        if (m < 0) m = LeerInt("Pausa", 0) * 60;
+        return m;
+    }
+
+    // ---- Perfiles: guardar varias opciones juntas y cambiarlas de una vez ----
+    public class Perfil { public string Nombre; public int Color = -1; public bool Ahorro, Leds; public int Gatillos; }
+
+    public static List<Perfil> LeerPerfiles()
+    {
+        var l = new List<Perfil>();
+        try
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp))
+            {
+                var v = k == null ? null : k.GetValue("Perfiles") as string;
+                if (string.IsNullOrEmpty(v)) return l;
+                foreach (var linea in v.Split('\n'))
+                {
+                    var p = linea.Split('|');
+                    if (p.Length < 5) continue;
+                    var pf = new Perfil { Nombre = Encoding.UTF8.GetString(Convert.FromBase64String(p[0])) };
+                    int.TryParse(p[1], out pf.Color); pf.Ahorro = p[2] == "1"; pf.Leds = p[3] == "1"; int.TryParse(p[4], out pf.Gatillos);
+                    l.Add(pf);
+                }
+            }
+        }
+        catch { }
+        return l;
+    }
+
+    public static void GuardarPerfiles(List<Perfil> l)
+    {
+        var sb = new StringBuilder();
+        foreach (var p in l)
+        {
+            if (sb.Length > 0) sb.Append('\n');
+            sb.Append(Convert.ToBase64String(Encoding.UTF8.GetBytes(p.Nombre ?? ""))).Append('|').Append(p.Color).Append('|')
+              .Append(p.Ahorro ? 1 : 0).Append('|').Append(p.Leds ? 1 : 0).Append('|').Append(p.Gatillos);
+        }
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue("Perfiles", sb.ToString()); } catch { }
+    }
+
+    public void UsarPerfil(int i)
+    {
+        var l = LeerPerfiles();
+        if (i < 0 || i >= l.Count) return;
+        var p = l[i];
+        foreach (var kv in seguimiento)
+        {
+            GuardarColor(kv.Key, p.Color);
+            GuardarAhorro(kv.Key, p.Ahorro);
+            GuardarInt("LedsBateria_" + kv.Key, p.Leds ? 1 : 0);
+        }
+        GuardarInt("GatilloPerfil", p.Gatillos);
+        GuardarInt("PerfilActivo", i);
+        ReaplicarTodas();
+        ReaplicarGatillos();
+        try { AvisoFlotante.Mostrar("Perfil: " + p.Nombre, "Se aplicó a los controles conectados.", 3); } catch { }
+        if (ventana != null && !ventana.IsDisposed) ventana.Invalidate();
+    }
+
+    public void SiguientePerfil()
+    {
+        var l = LeerPerfiles();
+        if (l.Count == 0) return;
+        UsarPerfil((LeerInt("PerfilActivo", -1) + 1) % l.Count);
+    }
+
+    // ---- Gatillos adaptativos según el juego que está adelante ----
+    int gatillosAplicados = 0;
+    public void AplicarGatillosJuego()
+    {
+        int tipo = JuegoAdelante == null ? 0 : LeerInt("Gatillo_" + JuegoAdelante, 0);
+        if (tipo == 0) tipo = LeerInt("GatilloPerfil", 0);   // si el juego no tiene uno propio, el del perfil
+        if (tipo == gatillosAplicados) return;
+        gatillosAplicados = tipo;
+        foreach (var kv in seguimiento)
+            if (kv.Value.Conectado) { var r = kv.Value.Ruta; int t = tipo; Task.Factory.StartNew(() => { try { DualSense.EfectoGatillos(r, t); } catch { } }); }
+    }
+    public void ReaplicarGatillos() { gatillosAplicados = -1; AplicarGatillosJuego(); }
+
+    // ---- Atajos con el control (PS + botón) ----
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    static void Tecla(byte vk) { keybd_event(vk, 0, 0, UIntPtr.Zero); keybd_event(vk, 0, 2, UIntPtr.Zero); }
+    readonly Dictionary<string, int> botonesAnteriores = new Dictionary<string, int>();
+
+    void RevisarAtajos(string clave, DualSense.EnVivo l)
+    {
+        int hat = l.B0 & 0x0F;
+        int ahora = (l.B2 & 0x01)                                   // PS
+            | ((hat == 7 || hat == 0 || hat == 1) ? 0x02 : 0)        // ↑
+            | ((hat == 3 || hat == 4 || hat == 5) ? 0x04 : 0)        // ↓
+            | ((hat == 5 || hat == 6 || hat == 7) ? 0x08 : 0)        // ←
+            | ((hat == 1 || hat == 2 || hat == 3) ? 0x10 : 0)        // →
+            | ((l.B0 & 0x10) != 0 ? 0x20 : 0)                        // □
+            | ((l.B0 & 0x80) != 0 ? 0x40 : 0)                        // △
+            | ((l.B0 & 0x40) != 0 ? 0x80 : 0)                        // ○
+            | ((l.B1 & 0x02) != 0 ? 0x100 : 0);                      // R1
+        int antes;
+        botonesAnteriores.TryGetValue(clave, out antes);
+        botonesAnteriores[clave] = ahora;
+        if ((ahora & 0x01) == 0) return;                            // sin PS apretado, nada
+        int nuevos = ahora & ~antes;
+        if ((nuevos & 0x02) != 0) Tecla(0xAF);                       // subir volumen
+        if ((nuevos & 0x04) != 0) Tecla(0xAE);                       // bajar volumen
+        if ((nuevos & 0x08) != 0) Tecla(0xB1);                       // canción anterior
+        if ((nuevos & 0x10) != 0) Tecla(0xB0);                       // canción siguiente
+        if ((nuevos & 0x80) != 0) Tecla(0xB3);                       // pausa / reproducir
+        if ((nuevos & 0x40) != 0) AlternarCartel();                  // batería encima del juego
+        if ((nuevos & 0x100) != 0) SiguientePerfil();                // siguiente perfil
+        if ((nuevos & 0x20) != 0)                                    // captura de pantalla (Windows + Impr Pant)
+        {
+            keybd_event(0x5B, 0, 0, UIntPtr.Zero); keybd_event(0x2C, 0, 0, UIntPtr.Zero);
+            keybd_event(0x2C, 0, 2, UIntPtr.Zero); keybd_event(0x5B, 0, 2, UIntPtr.Zero);
+        }
+    }
+
+    // ---- Botón de silencio del control = micrófono de la PC ----
+    readonly Dictionary<string, DualSense.EnVivo> lectores = new Dictionary<string, DualSense.EnVivo>();
+    readonly Dictionary<string, bool> muteAnterior = new Dictionary<string, bool>();
+    bool ledMic, micActivoAntes;
+
+    public void RevisarModoMicrofono()
+    {
+        bool mic = LeerInt("Microfono", 0) != 0;
+        bool activo = mic || LeerInt("AtajosControl", 0) != 0 || LeerInt("ContarBotones", 0) != 0 || LeerInt("PanelRapido", 1) != 0;
+        // Arrancar un lector por cada control conectado; frenar los que sobran
+        foreach (var kv in new List<KeyValuePair<string, DualSense.EnVivo>>(lectores))
+        {
+            Seguimiento sg;
+            if (!activo || !seguimiento.TryGetValue(kv.Key, out sg) || !sg.Conectado || !kv.Value.Activo) { kv.Value.Detener(); lectores.Remove(kv.Key); }
+        }
+        if (activo)
+            foreach (var kv in seguimiento)
+                if (kv.Value.Conectado && !lectores.ContainsKey(kv.Key) && kv.Value.Ruta != null)
+                {
+                    var l = new DualSense.EnVivo(); l.Iniciar(kv.Value.Ruta); lectores[kv.Key] = l;
+                    ledMic = !Microfono.Silenciado();   // fuerza a sincronizar la luz
+                }
+        if (activo && !microfono.Enabled) microfono.Start();
+        if (!activo && microfono.Enabled) microfono.Stop();
+        if (!mic && micActivoAntes)
+            foreach (var kv in seguimiento) if (kv.Value.Conectado) { var r = kv.Value.Ruta; Task.Factory.StartNew(() => { try { DualSense.LuzMicrofono(r, false); } catch { } }); }
+        micActivoAntes = mic;
+    }
+
+    int cuentaMic;
+    // Leer el ajuste 25 veces por segundo del registro sería un desperdicio: se guarda un rato
+    readonly Dictionary<string, KeyValuePair<DateTime, bool>> cacheAjustes = new Dictionary<string, KeyValuePair<DateTime, bool>>();
+    bool LeerIntRapidoPred(string nombre, bool pred)
+    {
+        KeyValuePair<DateTime, bool> v;
+        string k = nombre + "#";
+        if (cacheAjustes.TryGetValue(k, out v) && (DateTime.Now - v.Key).TotalSeconds < 2) return v.Value;
+        bool b = LeerInt(nombre, pred ? 1 : 0) != 0;
+        cacheAjustes[k] = new KeyValuePair<DateTime, bool>(DateTime.Now, b);
+        return b;
+    }
+
+    bool LeerIntRapido(string nombre)
+    {
+        KeyValuePair<DateTime, bool> v;
+        if (cacheAjustes.TryGetValue(nombre, out v) && (DateTime.Now - v.Key).TotalSeconds < 2) return v.Value;
+        bool b = LeerInt(nombre, 0) != 0;
+        cacheAjustes[nombre] = new KeyValuePair<DateTime, bool>(DateTime.Now, b);
+        return b;
+    }
+    void RevisarMicrofono()
+    {
+        bool mic = LeerIntRapido("Microfono"), atajos = LeerIntRapido("AtajosControl"), contar = LeerIntRapido("ContarBotones");
+        bool panelActivo = LeerIntRapidoPred("PanelRapido", true);
+        foreach (var kv in lectores)
+        {
+            if (!kv.Value.Recibiendo) continue;
+            if (contar) Botones.Contar(kv.Key, kv.Value);
+            if (panelActivo) RevisarPanel(kv.Key, kv.Value);
+            if (atajos) RevisarAtajos(kv.Key, kv.Value);
+            if (!mic) continue;
+            bool apretado = (kv.Value.B2 & 0x04) != 0, antes;
+            muteAnterior.TryGetValue(kv.Key, out antes);
+            muteAnterior[kv.Key] = apretado;
+            if (apretado && !antes) { Microfono.Alternar(); cuentaMic = 0; }
+        }
+        // Cada ~1 s (o al apretar) sincronizar la luz naranja del botón con el estado real del micrófono
+        if (mic && cuentaMic-- <= 0)
+        {
+            cuentaMic = 25;
+            bool sil = Microfono.Silenciado();
+            if (sil != ledMic)
+            {
+                ledMic = sil;
+                foreach (var kv in seguimiento) if (kv.Value.Conectado) { var r = kv.Value.Ruta; Task.Factory.StartNew(() => { try { DualSense.LuzMicrofono(r, sil); } catch { } }); }
+            }
+        }
+    }
+
+    // ---- Buscar el control: vibra y la luz parpadea unos segundos ----
+    public void Buscar(string clave)
+    {
+        Seguimiento s;
+        if (!seguimiento.TryGetValue(clave, out s) || !s.Conectado) return;
+        string ruta = s.Ruta;
+        int col = ColorDeseado(clave, s.Porcentaje); bool ahorro = LeerAhorro(clave) || EsNoche(); int leds = LedsBateria(clave, s.Porcentaje);
+        new Thread(() =>
+        {
+            try
+            {
+                for (int i = 0; i < 8; i++)
+                {
+                    DualSense.Vibrar(ruta, 255, 255); DualSense.EnviarLuz(ruta, 0xFFFFFF, false); Thread.Sleep(350);
+                    DualSense.Vibrar(ruta, 0, 0); DualSense.EnviarLuz(ruta, 0x000000, false); Thread.Sleep(300);
+                }
+                DualSense.EnviarLuz(ruta, col, ahorro, leds);   // volver a la luz de antes
+            }
+            catch { }
+        }) { IsBackground = true }.Start();
+    }
+
+    public void ApagarControl(string clave)
+    {
+        Task.Factory.StartNew(() => { try { DualSense.Apagar(clave); } catch (Exception ex) { Registro.Error("Apagar", ex); } })
+            .ContinueWith(t => { espera.Stop(); espera.Start(); }, hiloUI);
+    }
+
+    public void ReaplicarTodas() { foreach (var kv in new List<string>(seguimiento.Keys)) ReaplicarLuz(kv); }
+
+    public bool EsBluetooth(string clave) { Seguimiento s; return seguimiento.TryGetValue(clave, out s) && s.Conectado && s.Bluetooth; }
+    CartelFijo cartel;
+
+    // Ctrl+Alt+B: muestra u oculta la batería fija encima del juego
+    public void AlternarCartel()
+    {
+        try
+        {
+            if (cartel == null || cartel.IsDisposed) cartel = new CartelFijo();
+            if (cartel.Visible2) cartel.Ocultar();
+            else { cartel.Mostrar(ultimos); Actualizar(); }
+        }
+        catch { }
+    }
+
+    // Ajustes simples guardados (números)
+    public static int LeerInt(string nombre, int predeterminado)
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp)) { var v = k == null ? null : k.GetValue(nombre); return v is int ? (int)v : predeterminado; } }
+        catch { return predeterminado; }
+    }
+
+    public static void GuardarInt(string nombre, int valor)
+    {
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue(nombre, valor); } catch { }
+    }
+
+    public static void BorrarValor(string nombre)
+    {
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.DeleteValue(nombre, false); } catch { }
+    }
+
+    // Tema de la ventana: 0 automático (como Windows), 1 oscuro, 2 claro
+    public static int LeerTema()
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp)) { var v = k == null ? null : k.GetValue("Tema"); return v == null ? 0 : Math.Max(0, Math.Min(2, (int)v)); } }
+        catch { return 0; }
+    }
+
+    public static void GuardarTema(int t)
+    {
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue("Tema", t); } catch { }
+    }
+
+    public static bool TemaEsClaro(int tema)
+    {
+        if (tema == 1) return false;
+        if (tema == 2) return true;
+        try
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize"))
+            { var v = k == null ? null : k.GetValue("AppsUseLightTheme"); return v != null && (int)v == 1; }
+        }
+        catch { return false; }
+    }
+
+    public static bool AtajoActivado()
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp)) { var v = k == null ? null : k.GetValue("Atajo"); return v == null || (int)v != 0; } }
+        catch { return true; }
+    }
+
+    public void CambiarAtajo()
+    {
+        bool nuevo = !AtajoActivado();
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue("Atajo", nuevo ? 1 : 0); } catch { }
+        if (escucha != null) escucha.ActivarAtajo(nuevo);
+        if (!nuevo && cartel != null && !cartel.IsDisposed) cartel.Ocultar();
+    }
+    readonly System.Windows.Forms.Timer espera = new System.Windows.Forms.Timer { Interval = 900 }; // espera que Windows termine de instalar el aparato
+    bool pendiente;
+
+    [DllImport("user32.dll")] static extern bool DestroyIcon(IntPtr h);
+    [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+    [DllImport("psapi.dll")] static extern bool EmptyWorkingSet(IntPtr h);
+
+    public AppBandeja()
+    {
+        itemEstado = new ToolStripMenuItem("Buscando control...") { Enabled = false };
+        var itemAbrir = new ToolStripMenuItem("Abrir", null, (s, e) => AbrirVentana());
+        itemAbrir.Font = new Font(itemAbrir.Font, FontStyle.Bold);
+        menu.Items.Add(itemEstado);
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(itemAbrir);
+        menu.Items.Add(new ToolStripMenuItem("Actualizar ahora", null, (s, e) => Actualizar()));
+        menu.Items.Add(new ToolStripMenuItem("Batería sobre el juego (Ctrl+Alt+B)", null, (s, e) => AlternarCartel()));
+        menu.Items.Add(new ToolStripMenuItem("Panel rápido (PS + Options)", null, (s, e) => AlternarPanel()));
+        var itemCargar = new ToolStripMenuItem("Al terminar de cargar");
+        menu.Items.Add(itemCargar);
+        var itemActualizar = new ToolStripMenuItem("Actualizar", null, (s, e) => InstalarActualizacion()) { Visible = false };
+        menu.Items.Add(itemActualizar);
+        var itemPerfiles = new ToolStripMenuItem("Perfil");
+        menu.Items.Add(itemPerfiles);
+        menu.Opening += (s, e) =>
+        {
+            itemPerfiles.DropDownItems.Clear();
+            var l = LeerPerfiles(); int act = LeerInt("PerfilActivo", -1);
+            for (int i = 0; i < l.Count; i++) { int ii = i; itemPerfiles.DropDownItems.Add(new ToolStripMenuItem(l[i].Nombre, null, (s2, e2) => UsarPerfil(ii)) { Checked = i == act }); }
+            if (l.Count == 0) itemPerfiles.DropDownItems.Add(new ToolStripMenuItem("Creá perfiles en Configuración → Perfiles") { Enabled = false });
+            itemCargar.DropDownItems.Clear();
+            int ac = LeerInt("AlCargar", 0);
+            string[] ops = { "No hacer nada", "Suspender la PC", "Apagar la PC" };
+            for (int i = 0; i < 3; i++) { int ii = i; itemCargar.DropDownItems.Add(new ToolStripMenuItem(ops[i], null, (s2, e2) => GuardarInt("AlCargar", ii)) { Checked = ac == i }); }
+            itemActualizar.Visible = Actualizador.Nueva != null;
+            itemActualizar.Text = "Actualizar a la versión " + Actualizador.Nueva;
+        };
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(new ToolStripMenuItem("Salir", null, (s, e) => Salir()));
+
+        // El menú es un control de Windows Forms: a partir de acá existe el contexto de la interfaz.
+        hiloUI = TaskScheduler.FromCurrentSynchronizationContext();
+
+        ConfigurarPrimeraVez();
+
+        icono.ContextMenuStrip = menu;
+        icono.Text = "Batería DualSense";
+        PonerIcono(new EstadoControl());
+        icono.Visible = true;
+        icono.MouseDoubleClick += (s, e) => { if (e.Button == MouseButtons.Left) AbrirVentana(); };
+
+        // Reaccionar al instante cuando se enchufa o desenchufa algo
+        escucha = new EscuchaDispositivos();
+        espera.Tick += (s, e) => { espera.Stop(); Actualizar(); };
+        escucha.Cambio += () => { espera.Stop(); espera.Start(); };
+        escucha.Atajo += () => AlternarCartel();
+        if (AtajoActivado()) escucha.ActivarAtajo(true);
+
+        // Cada 2 segundos: ¿qué juego está adelante? (para la luz por juego y el recordatorio)
+        vigia.Tick += (s, e) => Vigilar();
+        vigia.Start();
+        microfono.Tick += (s, e) => RevisarMicrofono();
+        RevisarModoMicrofono();
+
+        // Buscar actualizaciones: a los 30 s de abrir y después una vez por día
+        var actualiz = new System.Windows.Forms.Timer { Interval = 30000 };
+        actualiz.Tick += (s, e) => { actualiz.Interval = 24 * 3600 * 1000; BuscarActualizacion(false); };
+        actualiz.Start();
+
+        reloj.Interval = 20000;
+        reloj.Tick += (s, e) => Actualizar();
+        reloj.Start();
+        Actualizar();
+    }
+
+    public List<Dispositivo> Ultimos { get { return ultimos; } }
+
+    public void BuscarActualizacion(bool manual)
+    {
+        if (Actualizador.Buscando) return;
+        Task.Factory.StartNew(() => Actualizador.Buscar()).ContinueWith(t =>
+        {
+            bool hay = !t.IsFaulted && t.Result;
+            if (hay && !manual) try { AvisoFlotante.Mostrar("Hay una versión nueva", "Batería DualSense " + Actualizador.Nueva + ". Se instala desde el ícono de la barra.", 3); } catch { }
+            if (ventana != null && !ventana.IsDisposed) ventana.Invalidate();
+        }, hiloUI);
+    }
+
+    public void InstalarActualizacion()
+    {
+        if (Actualizador.Descargando || Actualizador.UrlNueva == null) return;
+        if (ventana != null && !ventana.IsDisposed) ventana.Invalidate();
+        Task.Factory.StartNew(() => Actualizador.Actualizar()).ContinueWith(t =>
+        {
+            if (!t.IsFaulted && t.Result) Salir();   // la versión nueva ya se está abriendo
+            else if (ventana != null && !ventana.IsDisposed) ventana.Invalidate();
+        }, hiloUI);
+    }
+    public void AbrirVentanaPublica() { AbrirVentana(); }
+
+    // ---- Panel rápido (PS + Options) ----
+    PanelRapido panel;
+    CuentaRegresiva cuenta;
+    readonly Dictionary<string, int> panelAnterior = new Dictionary<string, int>();
+    public void AlternarPanel()
+    {
+        try
+        {
+            if (panel == null || panel.IsDisposed) panel = new PanelRapido(this);
+            if (panel.Visible) panel.Cerrar(); else panel.Abrir();
+        }
+        catch { }
+    }
+
+    void RevisarPanel(string clave, DualSense.EnVivo l)
+    {
+        int hat = l.B0 & 0x0F;
+        int m = ((hat == 7 || hat == 0 || hat == 1) ? 1 : 0) | ((hat == 3 || hat == 4 || hat == 5) ? 2 : 0)
+              | ((hat == 5 || hat == 6 || hat == 7) ? 4 : 0) | ((hat == 1 || hat == 2 || hat == 3) ? 8 : 0)
+              | ((l.B0 & 0x20) != 0 ? 16 : 0) | ((l.B0 & 0x40) != 0 ? 32 : 0)
+              | ((l.B1 & 0x20) != 0 ? 64 : 0) | ((l.B2 & 0x01) != 0 ? 128 : 0);
+        // La palanca izquierda también sirve para moverse
+        if (l.LY < 50) m |= 1; if (l.LY > 205) m |= 2; if (l.LX < 50) m |= 4; if (l.LX > 205) m |= 8;
+        int antes; panelAnterior.TryGetValue(clave, out antes); panelAnterior[clave] = m;
+        int nuevos = m & ~antes;
+        if ((nuevos & 32) != 0 && cuenta != null && !cuenta.IsDisposed && cuenta.Visible) { cuenta.Cancelar(); return; }   // ○ cancela el apagado
+        if ((m & 128) != 0 && (nuevos & 64) != 0) { AlternarPanel(); return; }   // PS + Options
+        if (panel == null || panel.IsDisposed || !panel.Visible || (m & 128) != 0) return;
+        if ((nuevos & 1) != 0) panel.Boton("arriba");
+        if ((nuevos & 2) != 0) panel.Boton("abajo");
+        if ((nuevos & 4) != 0) panel.Boton("izq");
+        if ((nuevos & 8) != 0) panel.Boton("der");
+        if ((nuevos & 16) != 0) panel.Boton("x");
+        if ((nuevos & 32) != 0) panel.Boton("o");
+    }
+
+    // ---- Ventana ----
+    void AbrirVentana()
+    {
+        if (ventana == null || ventana.IsDisposed)
+        {
+            ventana = new Ventana(this);
+            ventana.PonerDatos(ultimos);
+            ventana.FormClosed += (s, e) =>
+            {
+                ventana = null;
+                try { EmptyWorkingSet(GetCurrentProcess()); } catch { } // al cerrar, libera memoria
+            };
+            ventana.Show();
+            Actualizar();
+        }
+        if (ventana.WindowState == FormWindowState.Minimized) ventana.WindowState = FormWindowState.Normal;
+        ventana.Centrar();
+        ventana.Activate();
+    }
+
+    public void Actualizar()
+    {
+        // Si una lectura quedó trabada más de 20 s, se deja de esperarla
+        if (ocupado && (DateTime.Now - inicioLectura).TotalSeconds < 20) { pendiente = true; return; }
+        ocupado = true;
+        inicioLectura = DateTime.Now;
+        Task.Factory.StartNew(() =>
+        {
+            List<EstadoControl> ds;
+            try { ds = DualSense.LeerTodos(); } catch (Exception ex) { Registro.Error("Leer control", ex); ds = new List<EstadoControl>(); }
+            List<Dispositivo> bt;
+            try { bt = Bluetooth.Leer(); } catch (Exception ex) { Registro.Error("Leer Bluetooth", ex); bt = new List<Dispositivo>(); }
+            return Tuple.Create(ds, bt);
+        }).ContinueWith(t =>
+        {
+            ocupado = false;
+            var ds = t.IsFaulted ? new List<EstadoControl>() : t.Result.Item1;
+            var bt = t.IsFaulted ? new List<Dispositivo>() : t.Result.Item2;
+            try { Procesar(ds, bt); } catch (Exception ex) { Registro.Error("Procesar", ex); }
+            if (pendiente) { pendiente = false; espera.Stop(); espera.Start(); }
+        }, hiloUI);
+    }
+
+    // ---- Estado por cada control (se reconoce por su dirección única) ----
+    class Seguimiento
+    {
+        public int Numero, Mostrado = -1, Candidato = -1, NivelAvisado;
+        public DateTime CandidatoDesde, LlenoDesde = DateTime.MinValue;
+        public bool AvisoCompleto = true, AvisoProlongado, Conectado, ColorAplicado, AvisoLento;
+        public string LuzAplicada = "";
+        public byte[] UltimaEntrada;
+        public DateTime UltimaActividad = DateTime.Now;
+        public string Ruta;
+        public bool Bluetooth;
+        public int Porcentaje;
+        public bool Cargando;
+    }
+    readonly Dictionary<string, Seguimiento> seguimiento = new Dictionary<string, Seguimiento>();
+    DateTime ultimoProceso = DateTime.MinValue;
+
+    static bool HuboMovimiento(byte[] a, byte[] b)
+    {
+        if (a == null || b == null) return false;
+        for (int i = 0; i < 4; i++) if (Math.Abs(a[i] - b[i]) > 14) return true;   // palancas
+        for (int i = 4; i < 6; i++) if (Math.Abs(a[i] - b[i]) > 20) return true;   // gatillos
+        for (int i = 6; i < 9; i++) if (a[i] != b[i]) return true;                  // botones
+        return false;
+    }
+
+    Seguimiento Seg(string clave)
+    {
+        Seguimiento s;
+        if (!seguimiento.TryGetValue(clave, out s))
+        {
+            s = new Seguimiento();
+            int n = 1; while (seguimiento.Values.Any(x => x.Numero == n)) n++;
+            s.Numero = n;
+            seguimiento[clave] = s;
+        }
+        return s;
+    }
+
+    void Procesar(List<EstadoControl> controles, List<Dispositivo> bt)
+    {
+        // Los que se desconectaron
+        foreach (var kv in seguimiento)
+            if (kv.Value.Conectado && !controles.Exists(c => c.Clave == kv.Key))
+            {
+                kv.Value.Conectado = false; kv.Value.ColorAplicado = false; kv.Value.LuzAplicada = ""; kv.Value.Mostrado = -1; kv.Value.Candidato = -1;
+                kv.Value.LlenoDesde = DateTime.MinValue;
+                Historial.Registrar(kv.Key, 0, 3);
+                Cargas.Registrar(kv.Key, false, false, false, 0, null);
+            }
+
+        var lista = new List<Dispositivo>();
+        bool algunoActivo = false;
+        controles.Sort((a, b) => Seg(a.Clave).Numero.CompareTo(Seg(b.Clave).Numero));
+        foreach (var e in controles)
+        {
+            var s = Seg(e.Clave);
+            s.Conectado = true;
+            string baseNombre = e.Edge ? "DualSense Edge" : "DualSense";
+            e.Nombre = s.Numero == 1 ? baseNombre : baseNombre + " " + s.Numero;
+            Estabilizar(e, s);
+            Historial.Registrar(e.Clave, e.Porcentaje, e.Lleno ? 2 : e.Cargando ? 1 : 0);
+            Cargas.Registrar(e.Clave, true, e.Cargando, e.Lleno, e.Porcentaje, e.Bluetooth ? "Bluetooth" : (e.Puerto ?? "Cable USB"));
+            s.Ruta = e.Ruta; s.Bluetooth = e.Bluetooth; s.Porcentaje = e.Porcentaje; s.Cargando = e.Cargando || e.Lleno;
+
+            // ¿Se está usando? (cambiaron palancas o botones desde la lectura anterior)
+            if (HuboMovimiento(s.UltimaEntrada, e.Entrada)) { s.UltimaActividad = DateTime.Now; algunoActivo = true; ultimaActividadGlobal = DateTime.Now; }
+            if (e.Entrada != null) s.UltimaEntrada = e.Entrada;
+
+            // Apagado automático por Bluetooth si quedó quieto
+            int minutos = LeerInt("ApagadoAuto", 0);
+            if (e.Bluetooth && minutos > 0 && (DateTime.Now - s.UltimaActividad).TotalMinutes >= minutos)
+            {
+                s.UltimaActividad = DateTime.Now;
+                string clave = e.Clave;
+                Task.Factory.StartNew(() => { try { DualSense.Apagar(clave); } catch (Exception ex) { Registro.Error("Apagar", ex); } });
+            }
+
+            // Luz: se aplica al conectarse y cada vez que cambia lo que corresponde mostrar
+            bool recien = s.LuzAplicada == "";
+            try {
+            AplicarLuz(e, s, false);
+            } catch (Exception ex) { Registro.Error("Luz", ex); }
+            if (recien && gatillosAplicados > 0) { var r = e.Ruta; int t = gatillosAplicados; Task.Factory.StartNew(() => { try { DualSense.EfectoGatillos(r, t); } catch { } }); }
+
+            try {
+            Avisos(e, s);
+            } catch (Exception ex) { Registro.Error("Avisos", ex); }
+            lista.Add(new Dispositivo
+            {
+                Nombre = e.Nombre, Categoria = Cat.Controles, EsDualSense = true, Clave = e.Clave, Ruta = e.Ruta,
+                Conexion = e.Bluetooth ? "Bluetooth" : (e.Puerto ?? "Cable USB"),
+                Porcentaje = e.Porcentaje, Cargando = e.Cargando, Lleno = e.Lleno,
+                Restante = Historial.Restante(e.Clave, e.Porcentaje, e.Cargando, e.Lleno)
+            });
+        }
+        foreach (var d in bt)
+        {
+            // Evitar mostrar dos veces un DualSense conectado por Bluetooth
+            if (controles.Exists(c => c.Bluetooth) && d.Nombre.IndexOf("Wireless Controller", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+            lista.Add(d);
+        }
+
+        // Horas de juego: si el control se está usando, sumar el tiempo al juego que está adelante
+        var ahora = DateTime.Now;
+        if (algunoActivo && ultimoProceso != DateTime.MinValue)
+        try
+        {
+            string nombre, ruta;
+            string exe = Juegos.Adelante(out nombre, out ruta);
+            int seg = (int)Math.Min(30, (ahora - ultimoProceso).TotalSeconds);
+            if (Juegos.EsJuegoPosible(exe) && seg > 0) Juegos.Sumar(exe, nombre, ruta, seg);
+        }
+        catch (Exception ex) { Registro.Error("Horas de juego", ex); }
+        ultimoProceso = ahora;
+
+        // Ícono de la barra: el control con menos batería (el que más importa)
+        EstadoControl principal = null;
+        foreach (var e in controles) if (principal == null || e.Porcentaje < principal.Porcentaje) principal = e;
+        try { Mostrar(principal ?? new EstadoControl(), controles); } catch (Exception ex) { Registro.Error("Icono", ex); }
+
+        ultimos = lista;
+        try { RevisarModoMicrofono(); } catch (Exception ex) { Registro.Error("Lectores", ex); }
+        if (cartel != null && !cartel.IsDisposed) cartel.Actualizar(lista);
+        if (ventana != null && !ventana.IsDisposed) ventana.PonerDatos(lista);
+        else { try { EmptyWorkingSet(GetCurrentProcess()); } catch { } }
+    }
+
+    // ---- Estabilizar el porcentaje (el control lo calcula por voltaje y salta al enchufar/desenchufar) ----
+    static void Estabilizar(EstadoControl e, Seguimiento s)
+    {
+        if (e.Lleno) { s.Mostrado = 100; s.Candidato = -1; e.Porcentaje = 100; return; }
+        int p = e.Porcentaje;
+        if (s.Mostrado < 0) { s.Mostrado = p; s.Candidato = -1; return; }   // primera lectura
+
+        bool valido = p != s.Mostrado
+            && !(e.Cargando && p < s.Mostrado)     // cargando: no baja
+            && !(!e.Cargando && p > s.Mostrado);   // descargando: no sube
+        if (!valido) s.Candidato = -1;
+        else if (s.Candidato != p) { s.Candidato = p; s.CandidatoDesde = DateTime.Now; }
+        else if ((DateTime.Now - s.CandidatoDesde).TotalSeconds >= 30) { s.Mostrado = p; s.Candidato = -1; }
+        e.Porcentaje = s.Mostrado;
+    }
+
+    // Color que corresponde según la opción elegida (-2 = según la batería)
+    public static string JuegoAdelante;   // lo actualiza cada 2 segundos el vigilante de juegos
+
+    public static int ColorDeseado(string clave, int porcentaje)
+    {
+        if (JuegoAdelante != null)
+        {
+            int cj = LeerInt("LuzJuego_" + JuegoAdelante, -1);
+            if (cj >= 0) return cj;   // luz elegida para este juego
+        }
+        int col = LeerColor(clave);
+        if (col != -2) return col;
+        // Degradé: rojo (0%) → naranja → amarillo (50%) → verde (100%)
+        double t = Math.Max(0, Math.Min(1, porcentaje / 100.0));
+        int r, g;
+        if (t < 0.5) { r = 255; g = (int)(255 * (t / 0.5)); } else { r = (int)(255 * (1 - (t - 0.5) / 0.5)); g = 255; }
+        return (r << 16) | (g << 8) | 30;
+    }
+
+    void AplicarLuz(EstadoControl e, Seguimiento s, bool forzar)
+    {
+        int col = ColorDeseado(e.Clave, e.Porcentaje);
+        bool ahorro = LeerAhorro(e.Clave) || EsNoche();
+        int leds = LedsBateria(e.Clave, e.Porcentaje);
+        string firma = col + "|" + ahorro + "|" + leds;
+        if (!forzar && firma == s.LuzAplicada) return;
+        bool primeraVez = s.LuzAplicada == "";
+        s.LuzAplicada = firma;
+        if (primeraVez && col == -1 && !ahorro && leds < 0) return;   // nada elegido: no tocar la luz del control
+        var ruta = e.Ruta;
+        Task.Factory.StartNew(() => { try { DualSense.EnviarLuz(ruta, col, ahorro, leds); } catch { } });
+    }
+
+    // Lo llama la ventana al cambiar color o ahorro
+    public void ReaplicarLuz(string clave)
+    {
+        Seguimiento s;
+        if (!seguimiento.TryGetValue(clave, out s) || !s.Conectado) return;
+        var d = ultimos.Find(x => x.Clave == clave);
+        if (d == null) return;
+        AplicarLuz(new EstadoControl { Clave = clave, Ruta = d.Ruta, Porcentaje = d.Porcentaje }, s, true);
+    }
+
+    // Modo noche: luz tenue entre las horas elegidas
+    public static bool EsNoche()
+    {
+        if (LeerInt("Noche", 0) == 0) return false;
+        int desde = LeerInt("NocheDesde", 23), hasta = LeerInt("NocheHasta", 8), h = DateTime.Now.Hour;
+        return desde == hasta ? true : desde < hasta ? (h >= desde && h < hasta) : (h >= desde || h < hasta);
+    }
+    bool nocheAntes;
+
+    // Lucecitas de jugador como batería (opcional, por control): 1 a 5 encendidas
+    public static int LedsBateria(string clave, int porcentaje)
+    {
+        if (LeerInt("LedsBateria_" + clave, 0) == 0) return -1;
+        int n = porcentaje <= 20 ? 1 : porcentaje <= 40 ? 2 : porcentaje <= 60 ? 3 : porcentaje <= 80 ? 4 : 5;
+        return (1 << n) - 1;
+    }
+
+    public static bool LeerAhorro(string clave)
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp)) { var v = k == null ? null : k.GetValue("Ahorro_" + clave); return v != null && (int)v != 0; } }
+        catch { return false; }
+    }
+
+    public static void GuardarAhorro(string clave, bool si)
+    {
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue("Ahorro_" + clave, si ? 1 : 0); } catch { }
+    }
+
+    void Avisos(EstadoControl e, Seguimiento s)
+    {
+        // Batería baja: una vez al 20% y otra al 10% (por cada descarga)
+        if (!e.Cargando && !e.Lleno && e.Porcentaje <= 20)
+        {
+            int nivel = e.Porcentaje <= 10 ? 10 : 20;
+            if ((s.NivelAvisado == 0 || nivel < s.NivelAvisado) && AvisoActivado())
+            {
+                try { AvisoFlotante.Mostrar("Batería baja: " + e.Nombre, "Queda " + e.Porcentaje + "%. Se recomienda cargarlo.", nivel == 10 ? 1 : 0); } catch { }
+                if (LeerInt("VibrarAviso", 1) != 0) DualSense.VibrarUnRato(e.Ruta, 180, 700);
+            }
+            if (s.NivelAvisado == 0 || nivel < s.NivelAvisado) s.NivelAvisado = nivel;
+        }
+        else if (e.Cargando || e.Lleno || e.Porcentaje >= 30) s.NivelAvisado = 0;
+
+        // Carga completa (una vez por cada carga)
+        bool completo = e.Lleno || (e.Cargando && e.Porcentaje >= 100);
+        if (completo && !s.AvisoCompleto)
+        {
+            s.AvisoCompleto = true;
+            int alCargar = LeerInt("AlCargar", 0);
+            if (alCargar > 0)
+            {
+                GuardarInt("AlCargar", 0);   // es de una sola vez
+                try { cuenta = new CuentaRegresiva(alCargar == 2); cuenta.Iniciar(); } catch { }
+            }
+            if (CompletoActivado())
+                try { AvisoFlotante.Mostrar("Batería completa", e.Nombre + " ya está al 100%.", 2); } catch { }
+        }
+        else if (!completo && e.Porcentaje < 100) s.AvisoCompleto = false;
+
+        // Carga lenta: después de 40 min cargando, si va a menos de la mitad de lo normal
+        var ca = Cargas.Actual(e.Clave);
+        if (ca != null && e.Cargando && !e.Lleno)
+        {
+            double min = (DateTime.Now - ca.Inicio).TotalMinutes;
+            int cant; double normal = Cargas.MinutosCompleta(Cargas.De(e.Clave), out cant);
+            double velNormal = cant >= 2 && normal > 0 ? 100 / normal : 100 / 180.0;      // % por minuto (3 h si no hay datos)
+            double vel = min > 0 ? (e.Porcentaje - ca.Desde) / min : 0;
+            if (min >= 40 && vel < velNormal * 0.5 && !s.AvisoLento)
+            {
+                s.AvisoLento = true;
+                if (LeerInt("AvisoLento", 1) != 0)
+                    try { AvisoFlotante.Mostrar("Carga lenta: " + e.Nombre, "Carga más lento de lo normal. Probá otro cable o puerto.", 0); } catch { }
+            }
+        }
+        else s.AvisoLento = false;
+
+        // Carga prolongada: más de 2 horas enchufado al 100%
+        bool enchufadoLleno = completo && (e.Cargando || e.Lleno) && !e.Bluetooth;
+        if (enchufadoLleno)
+        {
+            if (s.LlenoDesde == DateTime.MinValue) s.LlenoDesde = DateTime.Now;
+            if (!s.AvisoProlongado && (DateTime.Now - s.LlenoDesde).TotalHours >= 2)
+            {
+                s.AvisoProlongado = true;
+                if (ProlongadoActivado())
+                    try { AvisoFlotante.Mostrar("Carga prolongada", e.Nombre + " lleva más de 2 h al 100%. Podés desconectarlo.", 3); } catch { }
+            }
+        }
+        else { s.LlenoDesde = DateTime.MinValue; s.AvisoProlongado = false; }
+    }
+
+    void Mostrar(EstadoControl e, List<EstadoControl> todos)
+    {
+        string texto;
+        if (todos.Count == 0) texto = "DualSense: no conectado";
+        else if (todos.Count == 1)
+        {
+            string via = e.Bluetooth ? "Bluetooth" : (e.Puerto ?? "Cable USB");
+            string carga = e.Lleno ? " · Carga completa" : e.Cargando ? " · Cargando" : "";
+            texto = e.Nombre + ": " + e.Porcentaje + "%" + carga + " (" + via + ")";
+        }
+        else
+        {
+            var partes = new List<string>();
+            foreach (var c in todos) partes.Add(c.Nombre + ": " + c.Porcentaje + "%" + (c.Cargando ? "+" : ""));
+            texto = string.Join(" · ", partes.ToArray());
+        }
+        icono.Text = texto.Length > 63 ? texto.Substring(0, 62) + "…" : texto;
+        itemEstado.Text = texto;
+        PonerIcono(e);
+    }
+
+    // Animación del ícono de la barra: 12 cuadros preparados una sola vez, que van rotando
+    const int CuadrosAnim = 12;
+    readonly List<Icon> cuadros = new List<Icon>();
+    readonly List<IntPtr> hCuadros = new List<IntPtr>();
+    readonly System.Windows.Forms.Timer animBarra = new System.Windows.Forms.Timer { Interval = 120 };
+    int cuadroActual;
+    EstadoControl ultimoEstado = new EstadoControl();
+    Icon iconoFijo;
+
+    public void RefrescarIcono() { firmaIcono = ""; PonerIcono(ultimoEstado); }
+
+    void BorrarCuadros()
+    {
+        animBarra.Stop();
+        foreach (var c in cuadros) c.Dispose();
+        foreach (var h in hCuadros) DestroyIcon(h);
+        cuadros.Clear(); hCuadros.Clear();
+    }
+
+    Icon CrearIcono(int tam, EstadoControl e, float fase, out IntPtr h)
+    {
+        using (var bmp = new Bitmap(tam, tam))
+        {
+            using (var g = Graphics.FromImage(bmp)) DibujarIcono(g, tam, e, fase);
+            h = bmp.GetHicon();
+            using (var ic = Icon.FromHandle(h)) return (Icon)ic.Clone();
+        }
+    }
+
+    void PonerIcono(EstadoControl e)
+    {
+        ultimoEstado = e;
+        int tam = SystemInformation.SmallIconSize.Width;
+        bool animar = e.Conectado && e.Cargando && !e.Lleno && LeerAnimacion() != 0;
+        string firma = tam + "|" + e.Conectado + "|" + e.Porcentaje + "|" + e.Cargando + "|" + e.Lleno + "|" + animar + "|" + UmbralAmarillo + "|" + UmbralRojo;
+        if (firma == firmaIcono) return; // no cambió nada: no redibujar
+        firmaIcono = firma;
+        animBarra.Stop();
+
+        // Guardar los viejos para liberarlos recién cuando ya no se usan
+        var viejos = new List<Icon>(cuadros); var hViejos = new List<IntPtr>(hCuadros);
+        cuadros.Clear(); hCuadros.Clear();
+        IntPtr hViejoFijo = hIconActual; hIconActual = IntPtr.Zero;
+
+        if (animar)
+        {
+            if (animBarra.Tag == null)
+            {
+                animBarra.Tag = 1;
+                animBarra.Tick += (s, ev) =>
+                {
+                    if (cuadros.Count == 0) { animBarra.Stop(); return; }
+                    cuadroActual = (cuadroActual + 1) % cuadros.Count;
+                    try { icono.Icon = cuadros[cuadroActual]; } catch { }
+                };
+            }
+            for (int i = 0; i < CuadrosAnim; i++)
+            {
+                IntPtr h; cuadros.Add(CrearIcono(tam, e, i / (float)CuadrosAnim, out h)); hCuadros.Add(h);
+            }
+            cuadroActual = 0;
+            icono.Icon = cuadros[0];
+            animBarra.Start();
+        }
+        else
+        {
+            var anteriorFijo = iconoFijo;
+            iconoFijo = CrearIcono(tam, e, -1, out hIconActual);
+            icono.Icon = iconoFijo;
+            if (anteriorFijo != null) anteriorFijo.Dispose();
+        }
+
+        foreach (var c in viejos) c.Dispose();
+        foreach (var h in hViejos) DestroyIcon(h);
+        if (hViejoFijo != IntPtr.Zero) DestroyIcon(hViejoFijo);
+    }
+
+    // Colores del ícono: amarillo por debajo de este %, rojo por debajo de este otro (los elige el usuario)
+    public static int UmbralAmarillo { get { return LeerInt("IconoAmarillo", 50); } }
+    public static int UmbralRojo { get { return Math.Min(LeerInt("IconoRojo", 30), UmbralAmarillo); } }
+
+    public static void DibujarIcono(Graphics g, int tam, EstadoControl e, float fase = -1)
+    {
+        Color fondo, letra = Color.White;
+        string txt;
+        if (!e.Conectado) { fondo = Color.FromArgb(110, 110, 110); txt = "–"; }
+        else
+        {
+            txt = e.Porcentaje.ToString();
+            if (e.Cargando || e.Lleno) fondo = fase >= 0 ? Color.FromArgb(18, 52, 120) : Color.FromArgb(30, 120, 220); // azul: enchufado
+            else if (e.Porcentaje >= UmbralAmarillo) fondo = Color.FromArgb(34, 150, 70);     // verde
+            else if (e.Porcentaje >= UmbralRojo) { fondo = Color.FromArgb(240, 180, 0); letra = Color.Black; } // amarillo
+            else fondo = Color.FromArgb(215, 40, 40);                              // rojo
+        }
+
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        g.Clear(Color.Transparent);
+        float r = tam * 0.22f;
+        using (var camino = Dibujo.Redondeado(new RectangleF(0, 0, tam - 1, tam - 1), r))
+        using (var pincel = new SolidBrush(fondo))
+        using (var borde = new Pen(Color.FromArgb(160, 0, 0, 0), 1f))
+        {
+            g.FillPath(pincel, camino);
+            g.DrawPath(borde, camino); // borde: se distingue en barra clara u oscura
+        }
+
+        if (fase >= 0)
+        {
+            // Cargando: un líquido celeste sube por el ícono en bucle
+            using (var camino = Dibujo.Redondeado(new RectangleF(0, 0, tam - 1, tam - 1), r))
+            {
+                var est = g.Save();
+                g.SetClip(camino);
+                float nivel = tam * (1 - fase);
+                var pts = new List<PointF>();
+                for (float x = -1; x <= tam + 1; x += 1f)
+                    pts.Add(new PointF(x, nivel + (float)Math.Sin(x * 0.7 + fase * Math.PI * 4) * tam * 0.06f));
+                pts.Add(new PointF(tam + 1, tam + 1)); pts.Add(new PointF(-1, tam + 1));
+                using (var b = new SolidBrush(Color.FromArgb(255, 40, 190, 255))) g.FillPolygon(b, pts.ToArray());
+                g.Restore(est);
+            }
+            // Número con contorno oscuro para que se lea sobre cualquier color
+            string t = e.Porcentaje >= 100 ? "99" : e.Porcentaje.ToString();
+            float fsz = tam * 0.72f;
+            using (var ff = new FontFamily("Segoe UI"))
+            {
+                GraphicsPath gp = null;
+                while (true)
+                {
+                    gp = new GraphicsPath();
+                    gp.AddString(t, ff, (int)FontStyle.Bold, fsz, PointF.Empty, StringFormat.GenericTypographic);
+                    var bb = gp.GetBounds();
+                    if (bb.Width <= tam - 3 || fsz < 6) break;
+                    gp.Dispose(); fsz -= 0.5f;
+                }
+                var bnd = gp.GetBounds();
+                using (var m = new Matrix()) { m.Translate((tam - bnd.Width) / 2f - bnd.X, (tam - bnd.Height) / 2f - bnd.Y); gp.Transform(m); }
+                using (var borde = new Pen(Color.FromArgb(210, 10, 40, 90), Math.Max(2f, tam / 8f)) { LineJoin = LineJoin.Round }) g.DrawPath(borde, gp);
+                using (var b = new SolidBrush(Color.White)) g.FillPath(b, gp);
+                gp.Dispose();
+            }
+            return;
+        }
+
+        if (e.Conectado && e.Porcentaje >= 100)
+        {
+            // Batería llena: dibujo una pila completa en vez de "100"
+            float w = tam * 0.62f, h = tam * 0.36f, x = (tam - w) / 2f - tam * 0.04f, y = (tam - h) / 2f;
+            using (var b = new SolidBrush(letra))
+            {
+                g.FillRectangle(b, x, y, w, h);
+                g.FillRectangle(b, x + w, y + h * 0.28f, tam * 0.08f, h * 0.44f);
+            }
+            return;
+        }
+        float fs = tam * 0.72f;
+        using (var sf = new StringFormat(StringFormat.GenericTypographic) { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+        {
+            sf.FormatFlags |= StringFormatFlags.NoWrap | StringFormatFlags.NoClip;
+            Font f = null;
+            try
+            {
+                while (true)
+                {
+                    f = new Font("Segoe UI", fs, FontStyle.Bold, GraphicsUnit.Pixel);
+                    if (g.MeasureString(txt, f, PointF.Empty, StringFormat.GenericTypographic).Width <= tam - 2 || fs < 6) break;
+                    f.Dispose(); fs -= 0.5f;
+                }
+                using (var b = new SolidBrush(letra))
+                    g.DrawString(txt, f, b, new RectangleF(0, 0.5f, tam, tam), sf);
+            }
+            finally { if (f != null) f.Dispose(); }
+        }
+    }
+
+    // ---- Configuración guardada ----
+    void ConfigurarPrimeraVez()
+    {
+        try
+        {
+            using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp))
+            {
+                if (k.GetValue("Configurado") == null)
+                {
+                    ActivarInicio(true); // por defecto arranca con Windows
+                    k.SetValue("Configurado", 1);
+                }
+                else if (InicioActivado()) ActivarInicio(true); // por si se movió el programa de carpeta
+            }
+        }
+        catch { }
+    }
+
+    public static bool InicioActivado()
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveRun)) return k != null && k.GetValue(NombreRun) != null; }
+        catch { return false; }
+    }
+
+    static void ActivarInicio(bool si)
+    {
+        using (var k = Registry.CurrentUser.CreateSubKey(ClaveRun))
+        {
+            if (si) k.SetValue(NombreRun, "\"" + Application.ExecutablePath + "\"");
+            else k.DeleteValue(NombreRun, false);
+        }
+    }
+
+    public void ProbarAviso()
+    {
+        int p = 15;
+        foreach (var d in ultimos) if (d.Categoria == Cat.Controles) { p = d.Porcentaje; break; }
+        try { AvisoFlotante.Mostrar("Prueba de aviso", "DualSense: " + p + "% de batería.", 0); } catch { }
+    }
+
+    public void CambiarInicio() { try { ActivarInicio(!InicioActivado()); } catch { } }
+
+    public static bool AvisoActivado()
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp)) { var v = k == null ? null : k.GetValue("AvisoBateriaBaja"); return v == null || (int)v != 0; } }
+        catch { return true; }
+    }
+
+    public static int LeerAnimacion()
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp)) { var v = k == null ? null : k.GetValue("Animacion"); return v == null ? 4 : Math.Max(0, Math.Min(4, (int)v)); } }
+        catch { return 4; }
+    }
+
+    public static void GuardarAnimacion(int i)
+    {
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue("Animacion", i); } catch { }
+    }
+
+    public static bool ProlongadoActivado()
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp)) { var v = k == null ? null : k.GetValue("AvisoCargaProlongada"); return v == null || (int)v != 0; } }
+        catch { return true; }
+    }
+
+    public void CambiarProlongado()
+    {
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue("AvisoCargaProlongada", ProlongadoActivado() ? 0 : 1); } catch { }
+    }
+
+    // Color de la luz de cada control (-1 = original)
+    public static int LeerColor(string clave)
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp)) { var v = k == null ? null : k.GetValue("Color_" + clave); return v == null ? -1 : (int)v; } }
+        catch { return -1; }
+    }
+
+    public static void GuardarColor(string clave, int rgb)
+    {
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue("Color_" + clave, rgb); } catch { }
+    }
+
+    public static bool CompletoActivado()
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp)) { var v = k == null ? null : k.GetValue("AvisoCargaCompleta"); return v == null || (int)v != 0; } }
+        catch { return true; }
+    }
+
+    public void CambiarCompleto()
+    {
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue("AvisoCargaCompleta", CompletoActivado() ? 0 : 1); } catch { }
+    }
+
+    public void CambiarAviso()
+    {
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue("AvisoBateriaBaja", AvisoActivado() ? 0 : 1); } catch { }
+    }
+
+    public void Salir()
+    {
+        reloj.Stop();
+        espera.Stop();
+        animBarra.Stop();
+        vigia.Stop();
+        microfono.Stop();
+        foreach (var l in lectores.Values) l.Detener();
+        Juegos.Guardar(true);
+        Botones.Guardar(true);
+        if (escucha != null) { escucha.ActivarAtajo(false); escucha.DestroyHandle(); }
+        if (cartel != null && !cartel.IsDisposed) cartel.Close();
+        if (panel != null && !panel.IsDisposed) panel.Close();
+        if (ventana != null && !ventana.IsDisposed) ventana.Close();
+        icono.Visible = false;
+        icono.Dispose();
+        BorrarCuadros();
+        if (hIconActual != IntPtr.Zero) DestroyIcon(hIconActual);
+        ExitThread();
+    }
+}
+
+static class Dibujo
+{
+    public static GraphicsPath Redondeado(RectangleF r, float rad)
+    {
+        var p = new GraphicsPath();
+        float d = Math.Min(rad * 2, Math.Min(r.Width, r.Height));
+        if (d <= 0.5f) { p.AddRectangle(r); return p; }
+        p.AddArc(r.X, r.Y, d, d, 180, 90);
+        p.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+        p.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+        p.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+        p.CloseFigure();
+        return p;
+    }
+}
+// ---- Otros dispositivos Bluetooth: la batería que Windows ya conoce (la misma que muestra Configuración) ----
+static class Bluetooth
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct SP_DEVINFO_DATA { public int cbSize; public Guid Clase; public int DevInst; public IntPtr Reservado; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct DEVPROPKEY { public Guid fmtid; public uint pid; public DEVPROPKEY(string g, uint p) { fmtid = new Guid(g); pid = p; } }
+
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "SetupDiGetClassDevsW")]
+    static extern IntPtr SetupDiGetClassDevs(IntPtr guid, string enumerador, IntPtr w, int flags);
+    [DllImport("setupapi.dll", SetLastError = true)]
+    static extern bool SetupDiEnumDeviceInfo(IntPtr set, int idx, ref SP_DEVINFO_DATA d);
+    [DllImport("setupapi.dll", SetLastError = true, EntryPoint = "SetupDiGetDevicePropertyW")]
+    static extern bool SetupDiGetDeviceProperty(IntPtr set, ref SP_DEVINFO_DATA d, ref DEVPROPKEY k, out uint tipo, byte[] buf, int size, out int req, int flags);
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "SetupDiGetDeviceInstanceIdW")]
+    static extern bool SetupDiGetDeviceInstanceId(IntPtr set, ref SP_DEVINFO_DATA d, StringBuilder sb, int size, out int req);
+    [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+
+    const int DIGCF_PRESENT = 0x2, DIGCF_ALLCLASSES = 0x4;
+
+    static DEVPROPKEY KBateria = new DEVPROPKEY("104EA319-6EE2-4701-BD47-8DDBF425BBE5", 2);
+    static DEVPROPKEY KNombre = new DEVPROPKEY("a45c254e-df1c-4efd-8020-67d146a850e0", 14);
+    static DEVPROPKEY KDescripcion = new DEVPROPKEY("a45c254e-df1c-4efd-8020-67d146a850e0", 2);
+    static DEVPROPKEY KConectado = new DEVPROPKEY("83DA6326-97A6-4088-9453-A1923F573B29", 15);
+    static DEVPROPKEY KClaseBT = new DEVPROPKEY("2BD67D8B-8BEB-48D5-87E0-6CDA3428040A", 10);
+
+    class Nodo { public string Id, Nombre, Direccion; public int Bateria = -1; public int Conectado = -1; public int ClaseBT = -1; }
+
+    public static List<Dispositivo> Leer()
+    {
+        var nodos = new List<Nodo>();
+        foreach (var en in new[] { "BTHENUM", "BTHLE", "BTHLEDevice" }) Juntar(en, nodos);
+
+        // Datos del aparato "principal" (nombre real, si está conectado y qué tipo es), por dirección Bluetooth
+        var principal = new Dictionary<string, Nodo>();
+        foreach (var n in nodos)
+        {
+            string id = n.Id.ToUpperInvariant();
+            if (n.Direccion != null && (id.StartsWith(@"BTHENUM\DEV_") || id.StartsWith(@"BTHLE\DEV_")))
+                principal[n.Direccion] = n;
+        }
+
+        var porDireccion = new Dictionary<string, Dispositivo>();
+        foreach (var n in nodos)
+        {
+            if (n.Bateria < 0 || n.Bateria > 100) continue;
+            string clave = n.Direccion ?? n.Id;
+            Nodo p;
+            principal.TryGetValue(clave, out p);
+            int conectado = n.Conectado >= 0 ? n.Conectado : (p != null ? p.Conectado : -1);
+            if (conectado == 0) continue; // emparejado pero apagado: no mostrar
+            string nombre = p != null && !string.IsNullOrEmpty(p.Nombre) ? p.Nombre : Limpiar(n.Nombre);
+            if (string.IsNullOrEmpty(nombre)) continue;
+            int clase = p != null && p.ClaseBT >= 0 ? p.ClaseBT : n.ClaseBT;
+
+            var d = new Dispositivo
+            {
+                Nombre = nombre,
+                Porcentaje = n.Bateria,
+                Categoria = Categoria(nombre, clase),
+                Conexion = n.Id.ToUpperInvariant().StartsWith("BTHLE") ? "Bluetooth LE" : "Bluetooth"
+            };
+            Dispositivo ya;
+            if (!porDireccion.TryGetValue(clave, out ya)) porDireccion[clave] = d;
+        }
+        var lista = new List<Dispositivo>(porDireccion.Values);
+        lista.Sort((a, b) => string.Compare(a.Nombre, b.Nombre, StringComparison.CurrentCultureIgnoreCase));
+        return lista;
+    }
+
+    static void Juntar(string enumerador, List<Nodo> nodos)
+    {
+        IntPtr set = SetupDiGetClassDevs(IntPtr.Zero, enumerador, IntPtr.Zero, DIGCF_ALLCLASSES | DIGCF_PRESENT);
+        if (set == IntPtr.Zero || set == new IntPtr(-1)) return;
+        try
+        {
+            var buf = new byte[1024];
+            var sb = new StringBuilder(512);
+            for (int i = 0; ; i++)
+            {
+                var d = new SP_DEVINFO_DATA(); d.cbSize = Marshal.SizeOf(d);
+                if (!SetupDiEnumDeviceInfo(set, i, ref d)) break;
+                int req; uint tipo;
+                var n = new Nodo();
+                sb.Length = 0;
+                n.Id = SetupDiGetDeviceInstanceId(set, ref d, sb, sb.Capacity, out req) ? sb.ToString() : "";
+                var m = Regex.Matches(n.Id.ToUpperInvariant(), "[0-9A-F]{12}");
+                if (m.Count > 0) n.Direccion = m[m.Count - 1].Value;
+
+                if (SetupDiGetDeviceProperty(set, ref d, ref KBateria, out tipo, buf, buf.Length, out req, 0) && req >= 1) n.Bateria = buf[0];
+                if (SetupDiGetDeviceProperty(set, ref d, ref KConectado, out tipo, buf, buf.Length, out req, 0) && req >= 1) n.Conectado = buf[0] != 0 ? 1 : 0;
+                if (SetupDiGetDeviceProperty(set, ref d, ref KClaseBT, out tipo, buf, buf.Length, out req, 0) && req >= 4) n.ClaseBT = BitConverter.ToInt32(buf, 0);
+                if (SetupDiGetDeviceProperty(set, ref d, ref KNombre, out tipo, buf, buf.Length, out req, 0) && req > 2)
+                    n.Nombre = Encoding.Unicode.GetString(buf, 0, req).TrimEnd('\0');
+                else if (SetupDiGetDeviceProperty(set, ref d, ref KDescripcion, out tipo, buf, buf.Length, out req, 0) && req > 2)
+                    n.Nombre = Encoding.Unicode.GetString(buf, 0, req).TrimEnd('\0');
+                nodos.Add(n);
+            }
+        }
+        finally { SetupDiDestroyDeviceInfoList(set); }
+    }
+
+    static string Limpiar(string s)
+    {
+        if (s == null) return null;
+        foreach (var suf in new[] { " Hands-Free AG Audio", " Hands-Free AG", " Hands-Free", " Avrcp Transport", " Stereo", " Manos libres" })
+            if (s.EndsWith(suf, StringComparison.OrdinalIgnoreCase)) s = s.Substring(0, s.Length - suf.Length);
+        return s.Trim();
+    }
+
+    public static int Categoria(string nombre, int clase)
+    {
+        if (clase > 0)
+        {
+            int mayor = (clase >> 8) & 0x1F, menor = (clase >> 2) & 0x3F;
+            if (mayor == 4) return Cat.Auriculares;
+            if (mayor == 5)
+            {
+                if ((menor & 0x0F) == 1 || (menor & 0x0F) == 2) return Cat.Controles;
+                if ((menor & 0x30) == 0x10) return Cat.Teclados;
+                if ((menor & 0x30) == 0x20) return Cat.Mouse;
+            }
+        }
+        string n = nombre.ToLowerInvariant();
+        if (Tiene(n, "controller", "gamepad", "joystick", "control", "dualsense", "dualshock")) return Cat.Controles;
+        if (Tiene(n, "headphone", "headset", "buds", "earbud", "auricular", "airpods", "wh-", "wf-", "jbl", "audio")) return Cat.Auriculares;
+        if (Tiene(n, "keyboard", "teclado", "keys")) return Cat.Teclados;
+        if (Tiene(n, "mouse", "ratón", "raton", "mx ")) return Cat.Mouse;
+        return Cat.Otros;
+    }
+
+    static bool Tiene(string s, params string[] p) { foreach (var x in p) if (s.Contains(x)) return true; return false; }
+}
+// ---- Ventana principal (dibujada a mano: liviana y con estilo propio) ----
+class Interfaz
+{
+    public List<Dispositivo> Datos = new List<Dispositivo>();
+    public int Categoria = Cat.Todos;
+    public Point Mouse = new Point(-1, -1);
+    public bool Inicio, Aviso, Completo, Prolongado;
+    public string ClaveDetalle;                 // control abierto en la pantalla de detalle
+    public int RangoHistorial;                  // 0 = 24 horas, 1 = 7 días
+    public DualSense.EnVivo Vivo;               // datos en vivo para la prueba del control
+    public Action AlCambiarProlongado, AlAbrirPrueba, AlCerrarPrueba;
+    public Action<Dispositivo, int> AlElegirColor;
+    public Action<Dispositivo> AlCambiarAhorro;
+    public Action<string> AlBuscarControl, AlApagarControl, AlCambiarAjuste;   // ajuste: nombre del interruptor guardado
+    public Action<int> AlVibrar;                                               // 0 izquierda, 1 derecha
+    public Action AlGatillos, AlGuardarCopia, AlRestaurarCopia, AlCambioLuzJuego, AlCambioGatilloJuego;
+    public bool GatillosActivos;
+    public Func<string, bool> EsBluetooth;
+    public int PestanaConfig;                     // 0 General, 1 Avisos, 2 Apariencia, 3 Atajos, 4 Perfiles, 5 Datos
+    public int PerfilEditando = -1;
+    public DateTime ConfirmarBorrado = DateTime.MinValue; public int PerfilABorrar = -1;
+    public Action<int> AlUsarPerfil;
+    public Action AlActualizar, AlBuscarActualizacion, AlAbrirAlcance, AlLimpiarBusqueda;
+    public string Busqueda = "";
+    public string Resaltar; public DateTime ResaltarHasta;
+    public Rectangle CajaBusqueda;                // dónde va el cuadro para escribir (lo usa la ventana)
+
+    // Todas las opciones de Configuración: texto exacto de la fila, pestaña y palabras extra para encontrarla
+    static readonly string[][] Indice =
+    {
+        new[] { "Iniciar con Windows", "0", "arranque inicio encender automatico" },
+        new[] { "Atajo Ctrl+Alt+B: batería fija encima del juego", "0", "teclado atajo cartel fijo overlay" },
+        new[] { "Botón de silencio del control = micrófono de la PC", "0", "mute mic microfono discord silenciar" },
+        new[] { "Apagado automático (Bluetooth)", "0", "apagar quieto minutos inactivo" },
+        new[] { "Al terminar de cargar (solo la próxima vez)", "0", "suspender apagar pc noche cargado" },
+        new[] { "Bluetooth de Windows", "0", "emparejar conectar configuracion" },
+        new[] { "Batería baja (al 20% y al 10%)", "1", "aviso cartel poca bateria" },
+        new[] { "Vibrar el control cuando avisa batería baja", "1", "vibracion aviso" },
+        new[] { "Recordar cargarlo al abrir un juego (menos de 30%)", "1", "recordatorio juego" },
+        new[] { "Carga completa (al llegar al 100%)", "1", "aviso lleno cien" },
+        new[] { "Carga prolongada (más de 2 h enchufado al 100%)", "1", "aviso enchufado mucho tiempo" },
+        new[] { "Carga lenta (cable o cargador con problemas)", "1", "cable cargador lento" },
+        new[] { "Pausa para descansar", "1", "descanso horas jugando tiempo" },
+        new[] { "Sonido de los avisos", "1", "sonar ruido audio" },
+        new[] { "Tema", "2", "oscuro claro color apariencia" },
+        new[] { "Animación de carga", "2", "energia aura liquido combo" },
+        new[] { "Modo noche: luz del control tenue", "2", "noche horario brillo luz" },
+        new[] { "Colores del ícono", "2", "icono barra amarillo rojo verde porcentaje" },
+        new[] { "Panel rápido con PS + Options", "3", "panel menu control" },
+        new[] { "Activar los demás atajos", "3", "volumen musica captura cancion atajos" },
+        new[] { "Perfiles", "4", "perfil competitivo combinaciones" },
+        new[] { "Copia de seguridad", "5", "backup guardar restaurar datos" },
+        new[] { "Actualizaciones", "5", "version nueva actualizar" },
+    };
+    static readonly string[] NombresPestanas = { "General", "Avisos", "Apariencia", "Atajos", "Perfiles", "Datos" };
+
+    static string SinAcentos(string s)
+    {
+        var d = (s ?? "").ToLowerInvariant().Normalize(NormalizationForm.FormD);
+        var sb = new StringBuilder();
+        foreach (char c in d) if (System.Globalization.CharUnicodeInfo.GetUnicodeCategory(c) != System.Globalization.UnicodeCategory.NonSpacingMark) sb.Append(c);
+        return sb.ToString();
+    }
+
+    List<string[]> Resultados()
+    {
+        var r = new List<string[]>();
+        var palabras = SinAcentos(Busqueda).Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+        foreach (var e in Indice)
+        {
+            string donde = SinAcentos(e[0] + " " + e[2]);
+            bool ok = palabras.Length > 0;
+            foreach (var p in palabras) if (!donde.Contains(p)) { ok = false; break; }
+            if (ok) r.Add(e);
+        }
+        return r;
+    }
+
+    // Marca con un borde la opción que se buscó (durante 3 segundos)
+    void MarcarSi(Graphics g, Rectangle r, string texto)
+    {
+        if (Resaltar == null || texto != Resaltar || DateTime.Now > ResaltarHasta) return;
+        using (var path = Dibujo.Redondeado(Rectangle.Inflate(r, 6, 2), 8))
+        using (var p = new Pen(Color.FromArgb(255, 176, 32), 2.5f)) g.DrawPath(p, path);
+    }
+    public Action<int, Rectangle> AlRenombrar;
+    public string EstadoCopia;
+    public string JuegoExpandido;                 // juego con la grilla de colores abierta
+    public Action<int> AlElegirTema;
+    public int Tema;                            // 0 automático, 1 oscuro, 2 claro
+    public bool Atajo;
+    public Action AlCambiarAtajo;
+    public readonly List<KeyValuePair<Rectangle, Action>> Zonas = new List<KeyValuePair<Rectangle, Action>>();
+    public Action AlCambiarInicio, AlCambiarAviso, AlCambiar, AlProbar, AlBuscar, AlAbrirBT, AlCambiarCompleto;
+    public Action<Encontrado> AlConectar;
+    public List<Encontrado> Encontrados = new List<Encontrado>();
+    public bool Buscando, BuscoUnaVez;
+
+    public const int AnchoMenu = 210, AltoTarjeta = 84, AltoFila = 68, AltoAnim = 108, AltoAvisos = 176, AltoGeneral = 124, AltoApariencia = 300, AltoJuego = 84, Separacion = 10, Arriba = 76;
+
+    static Color CFondo, CMenu, CTarjeta, CBorde, CSel, CHover, CTexto, CGris, CAzul, CRojo, CVerde, CCaja, CPista,
+        CBordeBoton, CBordeHover, CGuia, CAmarillo;
+    public static bool Claro;
+
+    // Colores de la ventana según el tema (claro u oscuro)
+    public static void AplicarTema(bool claro)
+    {
+        Claro = claro;
+        CAzul = Color.FromArgb(76, 141, 246);
+        if (!claro)
+        {
+            CFondo = Color.FromArgb(28, 28, 30); CMenu = Color.FromArgb(34, 34, 37); CTarjeta = Color.FromArgb(43, 43, 47);
+            CBorde = Color.FromArgb(58, 58, 63); CSel = Color.FromArgb(52, 52, 57); CHover = Color.FromArgb(44, 44, 48);
+            CTexto = Color.FromArgb(240, 240, 242); CGris = Color.FromArgb(160, 160, 168); CCaja = Color.FromArgb(54, 54, 59);
+            CPista = Color.FromArgb(70, 70, 76); CBordeBoton = Color.FromArgb(82, 82, 88); CBordeHover = Color.FromArgb(95, 95, 102);
+            CGuia = Color.FromArgb(60, 60, 66); CRojo = Color.FromArgb(240, 82, 82); CVerde = Color.FromArgb(63, 185, 80);
+            CAmarillo = Color.FromArgb(240, 180, 0);
+        }
+        else
+        {
+            CFondo = Color.FromArgb(243, 243, 246); CMenu = Color.FromArgb(233, 233, 238); CTarjeta = Color.FromArgb(255, 255, 255);
+            CBorde = Color.FromArgb(218, 218, 226); CSel = Color.FromArgb(224, 230, 242); CHover = Color.FromArgb(226, 226, 232);
+            CTexto = Color.FromArgb(24, 24, 30); CGris = Color.FromArgb(96, 96, 108); CCaja = Color.FromArgb(238, 238, 243);
+            CPista = Color.FromArgb(214, 214, 222); CBordeBoton = Color.FromArgb(190, 190, 200); CBordeHover = Color.FromArgb(160, 170, 195);
+            CGuia = Color.FromArgb(222, 222, 230); CRojo = Color.FromArgb(214, 48, 48); CVerde = Color.FromArgb(30, 150, 60);
+            CAmarillo = Color.FromArgb(190, 130, 0);
+        }
+    }
+    static Interfaz() { AplicarTema(false); }
+
+    static readonly string FuenteIconos = ElegirFuenteIconos();
+    static Font F(float px, FontStyle s) { return new Font("Segoe UI", px, s, GraphicsUnit.Pixel); }
+    static readonly Font FTituloApp = F(14, FontStyle.Bold), FMenu = F(13.5f, FontStyle.Regular),
+        FTitulo = F(24, FontStyle.Bold), FNombre = F(14.5f, FontStyle.Bold), FSub = F(12.5f, FontStyle.Regular),
+        FPorc = F(16, FontStyle.Bold), FVacio = F(14, FontStyle.Regular), FBoton = F(13.5f, FontStyle.Bold), FNombreGrande = F(16, FontStyle.Bold), FPorcGrande = F(19, FontStyle.Bold), FValor = F(17, FontStyle.Bold);
+    static readonly Font FIcoMenu = new Font(FuenteIconos, 13, FontStyle.Regular, GraphicsUnit.Pixel),
+        FIcoTarjeta = new Font(FuenteIconos, 18, FontStyle.Regular, GraphicsUnit.Pixel),
+        FIcoGrande = new Font(FuenteIconos, 26, FontStyle.Regular, GraphicsUnit.Pixel);
+
+    static string ElegirFuenteIconos()
+    {
+        foreach (var n in new[] { "Segoe Fluent Icons", "Segoe MDL2 Assets" })
+            using (var f = new Font(n, 12)) if (f.Name == n) return n;
+        return "Segoe UI Symbol";
+    }
+
+    static readonly string[] Titulos = { "Todos los dispositivos", "Controles", "Auriculares", "Teclados", "Mouse", "Otros dispositivos", "Configuración", "Agregar dispositivo", "Control", "Prueba del control", "Horas de juego", "Botones más usados", "Estadísticas de carga", "Alcance del Bluetooth" };
+    static readonly string[] Glifos = { "", "", "", "", "", "", "", "\uE710", "\uE7FC", "\uE7FC", "\uE768", "\uE7FC", "\uE7FC", "\uE7FC" };
+    static readonly string[] Tipos = { "Dispositivo", "Control", "Auriculares", "Teclado", "Mouse", "Dispositivo" };
+
+    public List<Dispositivo> Visibles()
+    {
+        if (Categoria == Cat.Todos) return Datos;
+        return Datos.FindAll(d => d.Categoria == Categoria);
+    }
+
+    public int AltoNecesario()
+    {
+        if (Categoria == Cat.Config && Busqueda.Length > 0) return Arriba + 56 + Math.Max(1, Math.Min(8, Resultados().Count)) * 46 + 24;
+        if (Categoria == Cat.Config)
+        {
+            int[] altos = { 160 + 10 + 88 + 10 + 88 + 10 + AltoFila, 64 + 6 * 36 + 10 + 46 + 44, AltoApariencia, 64 + 72 + 8 * 34 + 14, AltoPerfiles(), 96 + 10 + 96 };
+            return Arriba + 48 + altos[PestanaConfig] + 24;
+        }
+        if (Categoria == Cat.Juegos)
+        {
+            int n = Math.Max(1, Math.Min(5, Juegos.Ordenados().Count));
+            return Arriba + 94 + n * (AltoJuego + Separacion) + (JuegoExpandido != null ? 54 : 0) + 24;
+        }
+        if (Categoria == Cat.Detalle) return Arriba + 94 + 186 + 200 + AltoFila + 24;
+        if (Categoria == Cat.Botones) return Arriba + 64 + 10 + 320 + 24;
+        if (Categoria == Cat.Cargas) return Arriba + 94 + 136 + 10 + 46 + 5 * 32 + 10 + 24;
+        if (Categoria == Cat.Alcance) return Arriba + 94 + 230 + 10 + 64 + 24;
+        if (Categoria == Cat.Prueba) return Arriba + 190 + 10 + 74 + 10 + 120 + 10 + 74 + 24;
+        if (Categoria == Cat.Agregar) return Arriba + 96 + 22 + Math.Max(Encontrados.Count, 1) * (AltoFila + Separacion) + 24;
+        return Arriba + Math.Max(Visibles().Count, 1) * (AltoTarjeta + Separacion) + 24;
+    }
+
+    public void Pintar(Graphics g, int W, int H)
+    {
+        Zonas.Clear();
+        ZonasAnimadas.Clear();
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        g.Clear(CFondo);
+
+        // --- Menú lateral ---
+        using (var b = new SolidBrush(CMenu)) g.FillRectangle(b, 0, 0, AnchoMenu, H);
+        using (var p = new Pen(CBorde)) g.DrawLine(p, AnchoMenu, 0, AnchoMenu, H);
+        Texto(g, "Batería de dispositivos", FTituloApp, CTexto, new Rectangle(20, 18, AnchoMenu - 30, 22), false);
+
+        int y = 60;
+        for (int c = Cat.Todos; c <= Cat.Otros; c++) { ItemMenu(g, c, y); y += 40; }
+        using (var p = new Pen(CBorde)) g.DrawLine(p, 20, y + 3, AnchoMenu - 20, y + 3);
+        ItemMenu(g, Cat.Juegos, y + 10);
+        ItemMenu(g, Cat.Config, H - 54);
+
+        // --- Contenido ---
+        int x0 = AnchoMenu + 28, ancho = W - x0 - 28;
+        var det = DispositivoDetalle();
+        string titulo = Categoria == Cat.Detalle && det != null ? det.Nombre : Titulos[Categoria];
+        Texto(g, titulo, FTitulo, CTexto, new Rectangle(x0, 18, ancho - (Categoria == Cat.Detalle ? 380 : Categoria == Cat.Config ? 260 : 220), 38), false);
+
+        if (Categoria == Cat.Config) { PintarConfig(g, x0, ancho); return; }
+        if (Categoria == Cat.Detalle) { PintarDetalle(g, x0, ancho, det); return; }
+        if (Categoria == Cat.Prueba) { PintarPrueba(g, x0, ancho); return; }
+        if (Categoria == Cat.Juegos) { PintarJuegos(g, x0, ancho); return; }
+        if (Categoria == Cat.Botones) { PintarBotones(g, x0, ancho, det); return; }
+        if (Categoria == Cat.Cargas) { PintarCargas(g, x0, ancho, det); return; }
+        if (Categoria == Cat.Alcance) { PintarAlcance(g, x0, ancho, det); return; }
+        if (Categoria == Cat.Agregar) { PintarAgregar(g, x0, ancho); return; }
+
+        // Botón de arriba a la derecha, como en la referencia
+        Boton(g, new Rectangle(x0 + ancho - 200, 22, 200, 34), "+  Agregar dispositivo", false, true,
+            () => { Categoria = Cat.Agregar; if (AlCambiar != null) AlCambiar(); });
+
+        var lista = Visibles();
+        if (lista.Count == 0)
+        {
+            string msj = Categoria == Cat.Todos
+                ? "No hay dispositivos con batería conectados.\nConectá el control por cable USB o Bluetooth."
+                : "No hay dispositivos de este tipo conectados.";
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            using (var b = new SolidBrush(CGris))
+                g.DrawString(msj, FVacio, b, new RectangleF(x0, Arriba, ancho, 140), sf);
+            return;
+        }
+        y = Arriba;
+        foreach (var d in lista) { Tarjeta(g, d, new Rectangle(x0, y, ancho, AltoTarjeta)); y += AltoTarjeta + Separacion; }
+    }
+
+    void ItemMenu(Graphics g, int c, int y)
+    {
+        var r = new Rectangle(10, y, AnchoMenu - 20, 34);
+        bool sel = Categoria == c, hover = r.Contains(Mouse);
+        if (sel || hover)
+        {
+            using (var path = Dibujo.Redondeado(r, 6))
+            using (var b = new SolidBrush(sel ? CSel : CHover)) g.FillPath(b, path);
+        }
+        if (sel) using (var path = Dibujo.Redondeado(new RectangleF(r.X, r.Y + 9, 3, 16), 1.5f)) using (var b = new SolidBrush(CAzul)) g.FillPath(b, path);
+        Color col = sel ? CTexto : CGris;
+        Texto(g, Glifos[c], FIcoMenu, col, new Rectangle(r.X + 12, r.Y, 20, r.Height), true);
+        Texto(g, Titulos[c], FMenu, col, new Rectangle(r.X + 42, r.Y, r.Width - 46, r.Height), false);
+        int cc = c;
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(r, () => { Categoria = cc; if (AlCambiar != null) AlCambiar(); }));
+    }
+
+    // ---- Animaciones de carga ----
+    public int Animacion = 4;          // 0 ninguna, 1 energía, 2 aura, 3 líquido, 4 combo
+    public float Tiempo;               // segundos, lo avanza la ventana
+    public readonly List<Rectangle> ZonasAnimadas = new List<Rectangle>();
+    static readonly string[] NombresAnim = { "Ninguna", "Energía", "Aura", "Líquido", "Combo" };
+    public Action<int> AlElegirAnimacion;
+
+    public bool HayAnimacion()
+    {
+        if (Animacion == 0 || Categoria > Cat.Otros) return false;
+        return Visibles().Exists(d => d.Cargando && !d.Lleno);
+    }
+
+    bool Usa(int efecto) { return Animacion == efecto || Animacion == 4; }
+
+    void Tarjeta(Graphics g, Dispositivo d, Rectangle r)
+    {
+        bool anima = Animacion != 0 && d.Cargando && !d.Lleno;
+        if (anima) ZonasAnimadas.Add(Rectangle.Inflate(r, 8, 8));
+        bool clic = d.EsDualSense, hover = clic && r.Contains(Mouse);
+        if (clic)
+        {
+            var dd = d;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(r, () => { ClaveDetalle = dd.Clave; Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar(); }));
+        }
+
+        using (var path = Dibujo.Redondeado(r, 10))
+        {
+            using (var b = new SolidBrush(hover ? CSel : CTarjeta)) g.FillPath(b, path);
+            if (anima && Usa(3)) Liquido(g, path, r, d.Porcentaje);
+            if (anima && Usa(2)) Aura(g, path, r);
+            else using (var p = new Pen(hover ? CBordeHover : CBorde)) g.DrawPath(p, path);
+        }
+
+        // Ícono (grande); el DualSense con su dibujo propio o la foto del usuario
+        int lado = AltoTarjeta - 24;
+        var caja = new Rectangle(r.X + 14, r.Y + (r.Height - lado) / 2, lado, lado);
+        Image img = d.Nombre.StartsWith("DualSense") ? ImagenControl.Obtener() : null;
+        using (var path = Dibujo.Redondeado(caja, 10))
+        {
+            if (img != null && ImagenControl.EsFoto)
+            {
+                // Fondo claro para que se vea bien un control oscuro
+                using (var lg = new LinearGradientBrush(caja, Color.FromArgb(222, 225, 232), Color.FromArgb(168, 173, 184), 90f)) g.FillPath(lg, path);
+            }
+            else using (var b = new SolidBrush(CCaja)) g.FillPath(b, path);
+        }
+        if (img != null)
+        {
+            var dst = Rectangle.Inflate(caja, -5, -5);
+            float esc = Math.Min(dst.Width / (float)img.Width, dst.Height / (float)img.Height);
+            float w = img.Width * esc, h = img.Height * esc;
+            var im = g.InterpolationMode; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(img, dst.X + (dst.Width - w) / 2, dst.Y + (dst.Height - h) / 2, w, h);
+            g.InterpolationMode = im;
+        }
+        else Texto(g, Glifos[d.Categoria], FIcoGrande, CTexto, caja, true);
+
+        // Columna derecha: porcentaje y barra
+        const int anchoBarra = 180;
+        int xb = r.Right - 22 - anchoBarra;
+        bool baja = !d.Cargando && !d.Lleno && d.Porcentaje < 20;
+        Color colPorc = baja ? CRojo : CTexto;
+        Color colBarra = baja ? CRojo : (d.Cargando || d.Lleno) ? CVerde : CAzul;
+        string txtPorc = d.Porcentaje + "%";
+        var rPorc = new RectangleF(xb, r.Y + 13, anchoBarra, 26);
+        using (var sf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
+        using (var b = new SolidBrush(colPorc))
+            g.DrawString(txtPorc, FPorcGrande, b, rPorc, sf);
+        if (anima && Usa(2))
+        {
+            float anchoTxt = g.MeasureString(txtPorc, FPorcGrande).Width;
+            Rayo(g, rPorc.Right - anchoTxt - 14, rPorc.Y + rPorc.Height / 2);
+        }
+        var pista = new RectangleF(xb, r.Y + 50, anchoBarra, 6);
+        using (var path = Dibujo.Redondeado(pista, 3)) using (var b = new SolidBrush(CPista)) g.FillPath(b, path);
+        float lleno = Math.Max(6, anchoBarra * Math.Min(100, d.Porcentaje) / 100f);
+        var rLleno = new RectangleF(xb, pista.Y, lleno, pista.Height);
+        using (var path = Dibujo.Redondeado(rLleno, 3))
+        {
+            using (var b = new SolidBrush(colBarra)) g.FillPath(b, path);
+            if (anima && Usa(1)) Energia(g, path, rLleno);
+        }
+
+        if (!string.IsNullOrEmpty(d.Restante))
+            Texto(g, d.Restante, FSub, CGris, new Rectangle(xb, r.Y + 61, anchoBarra, 18), false);
+
+        // Nombre y detalle
+        int xt = caja.Right + 16, anchoTexto = xb - xt - 30;
+        string sub = Tipos[d.Categoria] + " · " + d.Conexion + (d.Lleno ? " · Carga completa" : d.Cargando ? " · Cargando" : "");
+        Texto(g, d.Nombre, FNombreGrande, CTexto, new Rectangle(xt, r.Y + 17, anchoTexto, 24), false);
+        Texto(g, sub, FSub, d.Cargando || d.Lleno ? CVerde : CGris, new Rectangle(xt, r.Y + 44, anchoTexto, 20), false);
+    }
+
+    // 1) Energía: un brillo recorre la barra y salen chispas de la punta
+    void Energia(Graphics g, GraphicsPath barra, RectangleF r)
+    {
+        float ciclo = (Tiempo % 1.6f) / 1.6f;
+        float cx = r.X - 40 + (r.Width + 80) * ciclo;
+        var estado = g.Save();
+        g.SetClip(barra);
+        using (var lg = new LinearGradientBrush(new RectangleF(cx - 40, r.Y, 80, r.Height), Color.FromArgb(0, 255, 255, 255), Color.FromArgb(0, 255, 255, 255), 0f))
+        {
+            var cb = new ColorBlend { Positions = new[] { 0f, 0.5f, 1f }, Colors = new[] { Color.FromArgb(0, 255, 255, 255), Color.FromArgb(200, 230, 255, 235), Color.FromArgb(0, 255, 255, 255) } };
+            lg.InterpolationColors = cb;
+            g.FillRectangle(lg, cx - 40, r.Y, 80, r.Height);
+        }
+        g.Restore(estado);
+
+        // Chispas
+        float px = r.Right, py = r.Y + r.Height / 2;
+        for (int i = 0; i < 9; i++)
+        {
+            float f = (Tiempo * 1.3f + i / 9f) % 1f;
+            double ang = (-70 + (i * 37) % 140) * Math.PI / 180.0;
+            float dist = 4 + f * 22;
+            float x = px + (float)Math.Cos(ang) * dist * 0.8f;
+            float y = py + (float)Math.Sin(ang) * dist;
+            int a = (int)(230 * (1 - f));
+            float s = 2.6f * (1 - f) + 0.8f;
+            using (var b = new SolidBrush(Color.FromArgb(a, i % 3 == 0 ? Color.FromArgb(255, 255, 200) : Color.FromArgb(120, 255, 160))))
+                g.FillEllipse(b, x - s / 2, y - s / 2, s, s);
+        }
+        // Resplandor en la punta
+        float brillo = 0.6f + 0.4f * (float)Math.Sin(Tiempo * 8);
+        using (var b = new SolidBrush(Color.FromArgb((int)(90 * brillo), 140, 255, 170))) g.FillEllipse(b, px - 7, py - 7, 14, 14);
+    }
+
+    // 2) Aura: borde con degradé que gira y resplandor suave
+    void Aura(Graphics g, GraphicsPath tarjeta, Rectangle r)
+    {
+        float ang = (Tiempo * 140) % 360;
+        double rad = ang * Math.PI / 180;
+        float cx = r.X + r.Width / 2f, cy = r.Y + r.Height / 2f, rr = r.Width / 2f;
+        var p1 = new PointF(cx - (float)Math.Cos(rad) * rr, cy - (float)Math.Sin(rad) * rr);
+        var p2 = new PointF(cx + (float)Math.Cos(rad) * rr, cy + (float)Math.Sin(rad) * rr);
+        if (Math.Abs(p1.X - p2.X) < 1 && Math.Abs(p1.Y - p2.Y) < 1) p2.X += 1;
+        using (var lg = new LinearGradientBrush(p1, p2, Color.White, Color.White))
+        {
+            lg.InterpolationColors = new ColorBlend
+            {
+                Positions = new[] { 0f, 0.35f, 0.5f, 0.65f, 1f },
+                Colors = new[] { Color.FromArgb(40, 200, 90), Color.FromArgb(70, 230, 255), Color.FromArgb(235, 255, 245),
+                                 Color.FromArgb(70, 230, 255), Color.FromArgb(40, 200, 90) }
+            };
+            lg.WrapMode = WrapMode.TileFlipX;
+            float pulso = 0.5f + 0.5f * (float)Math.Sin(Tiempo * 3);
+            using (var glow = new Pen(Color.FromArgb((int)(25 + 35 * pulso), 80, 255, 160), 7f)) g.DrawPath(glow, tarjeta);
+            using (var glow2 = new Pen(Color.FromArgb((int)(40 + 40 * pulso), 80, 255, 180), 3.5f)) g.DrawPath(glow2, tarjeta);
+            using (var p = new Pen(lg, 1.8f)) g.DrawPath(p, tarjeta);
+        }
+    }
+
+    // Rayo fijo junto al porcentaje
+    void Rayo(Graphics g, float x, float y)
+    {
+        var pts = new[] { new PointF(2, -9), new PointF(-5, 1), new PointF(0, 1), new PointF(-2, 9), new PointF(5, -2), new PointF(0, -2) };
+        for (int i = 0; i < pts.Length; i++) pts[i] = new PointF(x + pts[i].X, y + pts[i].Y);
+        using (var b = new SolidBrush(Color.FromArgb(255, 255, 214, 60))) g.FillPolygon(b, pts);
+    }
+
+    // 3) Líquido: la tarjeta se llena de líquido verde con olas y burbujas
+    void Liquido(Graphics g, GraphicsPath tarjeta, Rectangle r, int porcentaje)
+    {
+        float nivel = r.X + r.Width * Math.Max(4, Math.Min(100, porcentaje)) / 100f;
+        var estado = g.Save();
+        g.SetClip(tarjeta);
+        using (var ola = new GraphicsPath())
+        {
+            var pts = new List<PointF> { new PointF(r.X, r.Y) };
+            for (float y = r.Y; y <= r.Bottom; y += 3)
+                pts.Add(new PointF(nivel + 5 * (float)Math.Sin(y * 0.16 + Tiempo * 4.5) + 3 * (float)Math.Sin(y * 0.31 - Tiempo * 3), y));
+            pts.Add(new PointF(nivel, r.Bottom)); pts.Add(new PointF(r.X, r.Bottom));
+            ola.AddPolygon(pts.ToArray());
+            using (var lg = new LinearGradientBrush(new RectangleF(r.X, r.Y, Math.Max(2, nivel - r.X + 10), r.Height), Color.FromArgb(18, 60, 190, 100), Color.FromArgb(70, 60, 220, 120), 0f))
+                g.FillPath(lg, ola);
+            using (var p = new Pen(Color.FromArgb(110, 120, 255, 170), 1.5f))
+                g.DrawLines(p, pts.GetRange(1, pts.Count - 3).ToArray());
+        }
+        // Burbujas que suben
+        for (int i = 0; i < 7; i++)
+        {
+            float f = (Tiempo * (0.35f + (i % 4) * 0.08f) + i * 0.137f) % 1f;
+            float bx = r.X + 8 + ((i * 53) % 97) / 97f * Math.Max(10, nivel - r.X - 16);
+            float by = r.Bottom - 4 - f * (r.Height - 6);
+            float s = 2.5f + (i % 3) * 1.3f;
+            using (var p = new Pen(Color.FromArgb((int)(75 * (1 - f * 0.7f)), 170, 255, 200), 1f)) g.DrawEllipse(p, bx - s, by - s, s * 2, s * 2);
+        }
+        g.Restore(estado);
+    }
+
+    // Fila de Configuración para elegir la animación (botones propios, sin listas desplegables)
+    void FilaAnimacion(Graphics g, Rectangle r)
+    {
+        using (var path = Dibujo.Redondeado(r, 8))
+        {
+            using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
+            using (var p = new Pen(CBorde)) g.DrawPath(p, path);
+        }
+        Texto(g, "Animación de carga", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 13, r.Width - 40, 22), false);
+        Texto(g, "Se ve en la ventana y en el ícono de la barra mientras el control carga.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 40, 20), false);
+        int n = NombresAnim.Length, gap = 8, x = r.X + 20, ancho = (r.Width - 40 - gap * (n - 1)) / n;
+        for (int i = 0; i < n; i++)
+        {
+            var bt = new Rectangle(x + i * (ancho + gap), r.Y + 64, ancho, 32);
+            bool sel = Animacion == i, hover = bt.Contains(Mouse);
+            using (var path = Dibujo.Redondeado(bt, 6))
+            {
+                using (var b = new SolidBrush(sel ? CAzul : hover ? CSel : CCaja)) g.FillPath(b, path);
+                if (!sel) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, NombresAnim[i], FBoton, sel ? Color.White : CTexto, bt, true);
+            int ii = i;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(bt, () => { if (AlElegirAnimacion != null) AlElegirAnimacion(ii); }));
+        }
+    }
+
+    void PintarConfig(Graphics g, int x0, int ancho)
+    {
+        // Cuadro de búsqueda arriba a la derecha (el texto lo escribe un recuadro real encima)
+        CajaBusqueda = new Rectangle(x0 + ancho - 250, 22, 250, 34);
+        using (var path = Dibujo.Redondeado(CajaBusqueda, 8))
+        {
+            using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
+            using (var p = new Pen(Busqueda.Length > 0 ? CAzul : CBordeBoton)) g.DrawPath(p, path);
+        }
+        Texto(g, "\uE721", FIcoMenu, CGris, new Rectangle(CajaBusqueda.X + 10, CajaBusqueda.Y, 20, CajaBusqueda.Height), true);
+        if (Busqueda.Length > 0)
+        {
+            PintarResultados(g, x0, ancho);
+            return;
+        }
+        // Pestañas
+        string[] pest = { "General", "Avisos", "Apariencia", "Atajos", "Perfiles", "Datos" };
+        int gapP = 6, wP = (ancho - gapP * 5) / 6;
+        for (int i = 0; i < 6; i++)
+        {
+            var bt = new Rectangle(x0 + i * (wP + gapP), Arriba, wP, 34);
+            bool sel = PestanaConfig == i;
+            using (var path = Dibujo.Redondeado(bt, 7))
+            {
+                using (var b = new SolidBrush(sel ? CAzul : bt.Contains(Mouse) ? CSel : CTarjeta)) g.FillPath(b, path);
+                if (!sel) using (var p = new Pen(CBorde)) g.DrawPath(p, path);
+            }
+            Texto(g, pest[i], FBoton, sel ? Color.White : CTexto, bt, true);
+            int ii = i;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(bt, () => { PestanaConfig = ii; if (AlCambiar != null) AlCambiar(); }));
+        }
+        int y = Arriba + 48;
+
+        if (PestanaConfig == 0)
+        {
+            var rgen = new Rectangle(x0, y, ancho, 160);
+            Panel(g, rgen);
+            Texto(g, "General", FNombre, CTexto, new Rectangle(rgen.X + 20, rgen.Y + 14, 200, 22), false);
+            LineaInterruptor(g, new Rectangle(rgen.X + 20, rgen.Y + 44, rgen.Width - 40, 36), "Iniciar con Windows", Inicio, AlCambiarInicio);
+            LineaInterruptor(g, new Rectangle(rgen.X + 20, rgen.Y + 80, rgen.Width - 40, 36), "Atajo Ctrl+Alt+B: batería fija encima del juego", Atajo, AlCambiarAtajo);
+            LineaAjuste(g, new Rectangle(rgen.X + 20, rgen.Y + 116, rgen.Width - 40, 36), "Botón de silencio del control = micrófono de la PC", "Microfono", 0);
+            y += 170;
+
+            var rap = new Rectangle(x0, y, ancho, 88);
+            Panel(g, rap);
+            Texto(g, "Apagado automático (Bluetooth)", FNombre, CTexto, new Rectangle(rap.X + 20, rap.Y + 12, 300, 22), false);
+            MarcarSi(g, Rectangle.Inflate(rap, -6, -2), "Apagado automático (Bluetooth)");
+            int[] mins = { 0, 10, 20, 30 };
+            int actual = Array.IndexOf(mins, AppBandeja.LeerInt("ApagadoAuto", 0));
+            FilaChips(g, new Rectangle(rap.X + 20, rap.Y + 44, rap.Width - 40, 32), "Si queda quieto", new[] { "Nunca", "10 min", "20 min", "30 min" }, Math.Max(0, actual),
+                i => { AppBandeja.GuardarInt("ApagadoAuto", mins[i]); if (AlCambiar != null) AlCambiar(); });
+            y += 98;
+
+            var rcg = new Rectangle(x0, y, ancho, 88);
+            Panel(g, rcg);
+            Texto(g, "Al terminar de cargar (solo la próxima vez)", FNombre, CTexto, new Rectangle(rcg.X + 20, rcg.Y + 12, 400, 22), false);
+            MarcarSi(g, Rectangle.Inflate(rcg, -6, -2), "Al terminar de cargar (solo la próxima vez)");
+            FilaChips(g, new Rectangle(rcg.X + 20, rcg.Y + 44, rcg.Width - 40, 32), "La PC va a…", new[] { "No hacer nada", "Suspenderse", "Apagarse" },
+                Math.Max(0, Math.Min(2, AppBandeja.LeerInt("AlCargar", 0))), op => { AppBandeja.GuardarInt("AlCargar", op); if (AlCambiar != null) AlCambiar(); });
+            y += 98;
+
+            FilaBoton(g, new Rectangle(x0, y, ancho, AltoFila), "Bluetooth de Windows",
+                "Abre la configuración de Bluetooth de Windows.", "Abrir", AlAbrirBT);
+        }
+        else if (PestanaConfig == 1)
+        {
+            var r = new Rectangle(x0, y, ancho, 64 + 6 * 36 + 10 + 46 + 44);
+            Panel(g, r);
+            Texto(g, "Avisos", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 200, 22), false);
+            Texto(g, "Carteles que aparecen encima de cualquier juego.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 170, 20), false);
+            Boton(g, new Rectangle(r.Right - 20 - 110, r.Y + 16, 110, 32), "Probar", false, true, AlProbar);
+            int ly = r.Y + 64;
+            LineaInterruptor(g, new Rectangle(r.X + 20, ly, r.Width - 40, 36), "Batería baja (al 20% y al 10%)", Aviso, AlCambiarAviso); ly += 36;
+            LineaAjuste(g, new Rectangle(r.X + 20, ly, r.Width - 40, 36), "Vibrar el control cuando avisa batería baja", "VibrarAviso", 1); ly += 36;
+            LineaAjuste(g, new Rectangle(r.X + 20, ly, r.Width - 40, 36), "Recordar cargarlo al abrir un juego (menos de 30%)", "Recordatorio", 1); ly += 36;
+            LineaInterruptor(g, new Rectangle(r.X + 20, ly, r.Width - 40, 36), "Carga completa (al llegar al 100%)", Completo, AlCambiarCompleto); ly += 36;
+            LineaInterruptor(g, new Rectangle(r.X + 20, ly, r.Width - 40, 36), "Carga prolongada (más de 2 h enchufado al 100%)", Prolongado, AlCambiarProlongado);
+            ly += 36;
+            LineaAjuste(g, new Rectangle(r.X + 20, ly, r.Width - 40, 36), "Carga lenta (cable o cargador con problemas)", "AvisoLento", 1);
+            ly += 36;
+            int minPausa = AppBandeja.MinutosPausa();
+            int guardados = AppBandeja.LeerInt("PausaMin", -1); if (guardados <= 0) guardados = minPausa > 0 ? minPausa : 120;
+            LineaInterruptor(g, new Rectangle(r.X + 20, ly, r.Width - 40 - 230, 36), "Pausa para descansar", minPausa > 0, () =>
+            {
+                bool activa = AppBandeja.MinutosPausa() > 0;
+                AppBandeja.GuardarInt("PausaActiva", activa ? 0 : 1);
+                if (!activa && AppBandeja.LeerInt("PausaMin", -1) <= 0) AppBandeja.GuardarInt("PausaMin", guardados);
+                if (AlCambiar != null) AlCambiar();
+            });
+            SelectorMinutos(g, r.Right - 20 - 214, ly + 2, guardados, minPausa > 0);
+            ly += 40;
+            using (var p = new Pen(CBorde)) g.DrawLine(p, r.X + 20, ly, r.Right - 20, ly);
+            FilaChips(g, new Rectangle(r.X + 20, ly + 8, r.Width - 40, 30), "Sonido de los avisos", new[] { "Ninguno", "Suave", "Alerta" },
+                Math.Max(0, Math.Min(2, AppBandeja.LeerInt("SonidoAviso", 0))), op => { AppBandeja.GuardarInt("SonidoAviso", op); SonidoAviso.Sonar(op); if (AlCambiar != null) AlCambiar(); });
+        }
+        else if (PestanaConfig == 2)
+        {
+            var ra = new Rectangle(x0, y, ancho, AltoApariencia);
+            Panel(g, ra);
+            Texto(g, "Apariencia", FNombre, CTexto, new Rectangle(ra.X + 20, ra.Y + 14, 200, 22), false);
+            FilaChips(g, new Rectangle(ra.X + 20, ra.Y + 46, ra.Width - 40, 32), "Tema", new[] { "Automático", "Oscuro", "Claro" }, Tema, AlElegirTema);
+            FilaChips(g, new Rectangle(ra.X + 20, ra.Y + 88, ra.Width - 40, 32), "Animación de carga", NombresAnim, Animacion, AlElegirAnimacion);
+            LineaAjuste(g, new Rectangle(ra.X + 20, ra.Y + 130, ra.Width - 40, 36), "Modo noche: luz del control tenue", "Noche", 0);
+            // Horario del modo noche con botones − / + (sin barras deslizables)
+            int hy = ra.Y + 170;
+            Texto(g, "Horario", FMenu, CTexto, new Rectangle(ra.X + 20, hy, 150, 32), false);
+            SelectorHora(g, ra.X + 170, hy, "De", "NocheDesde", 23);
+            SelectorHora(g, ra.X + 170 + 180, hy, "a", "NocheHasta", 8);
+            // Colores del ícono de la barra
+            int cy = hy + 44;
+            using (var p = new Pen(CBorde)) g.DrawLine(p, ra.X + 20, cy - 6, ra.Right - 20, cy - 6);
+            MarcarSi(g, new Rectangle(ra.X + 20, cy, ra.Width - 40, 76), "Colores del ícono");
+            SelectorPorcentaje(g, ra.X + 20, cy, "Ícono amarillo debajo de", "IconoAmarillo", 50, Color.FromArgb(240, 180, 0));
+            SelectorPorcentaje(g, ra.X + 20, cy + 44, "Ícono rojo debajo de", "IconoRojo", 30, Color.FromArgb(215, 40, 40));
+        }
+        else if (PestanaConfig == 3)
+        {
+            var rt = new Rectangle(x0, y, ancho, 64 + 72 + 8 * 34 + 14);
+            Panel(g, rt);
+            Texto(g, "Atajos con el control", FNombre, CTexto, new Rectangle(rt.X + 20, rt.Y + 14, 300, 22), false);
+            Texto(g, "Mantené apretado PS y tocá otro botón. No gastan batería del control.", FSub, CGris, new Rectangle(rt.X + 20, rt.Y + 36, rt.Width - 40, 20), false);
+            LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 64, rt.Width - 40, 36), "Panel rápido con PS + Options", "PanelRapido", 1);
+            LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 100, rt.Width - 40, 36), "Activar los demás atajos", "AtajosControl", 0);
+            var atajos = new[] {
+                new[] { "Options", "Abrir o cerrar el panel rápido" },
+                new[] { "↑", "Subir volumen de la PC" }, new[] { "↓", "Bajar volumen de la PC" },
+                new[] { "← / →", "Canción anterior / siguiente" }, new[] { "○", "Pausar o reproducir música" },
+                new[] { "△", "Mostrar u ocultar la batería encima del juego" }, new[] { "□", "Captura de pantalla (se guarda en Imágenes)" },
+                new[] { "R1", "Cambiar al siguiente perfil" } };
+            int ay = rt.Y + 142;
+            foreach (var a in atajos)
+            {
+                using (var p = new Pen(CBorde)) g.DrawLine(p, rt.X + 20, ay - 2, rt.Right - 20, ay - 2);
+                var tecla = new Rectangle(rt.X + 20, ay + 3, 110, 26);
+                using (var path = Dibujo.Redondeado(tecla, 6))
+                {
+                    using (var b = new SolidBrush(CCaja)) g.FillPath(b, path);
+                    using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+                }
+                Texto(g, "PS + " + a[0], FSub, CTexto, tecla, true);
+                Texto(g, a[1], FMenu, CTexto, new Rectangle(tecla.Right + 16, ay, rt.Right - 20 - tecla.Right - 16, 32), false);
+                ay += 34;
+            }
+        }
+        else if (PestanaConfig == 4) PintarPerfiles(g, x0, y, ancho);
+        else
+        {
+            var rd = new Rectangle(x0, y, ancho, 96);
+            Panel(g, rd);
+            Texto(g, "Copia de seguridad", FNombre, CTexto, new Rectangle(rd.X + 20, rd.Y + 14, 300, 22), false);
+            MarcarSi(g, Rectangle.Inflate(rd, -6, -2), "Copia de seguridad");
+            Texto(g, "Configuración, historial y horas de juego.", FSub, CGris, new Rectangle(rd.X + 20, rd.Y + 38, rd.Width - 280, 20), false);
+            Boton(g, new Rectangle(rd.Right - 20 - 110, rd.Y + 18, 110, 34), "Restaurar", false, true, AlRestaurarCopia);
+            Boton(g, new Rectangle(rd.Right - 20 - 110 - 8 - 110, rd.Y + 18, 110, 34), "Guardar", true, true, AlGuardarCopia);
+            if (!string.IsNullOrEmpty(EstadoCopia))
+                Texto(g, EstadoCopia, FSub, EstadoCopia.StartsWith("No") ? CRojo : CVerde, new Rectangle(rd.X + 20, rd.Y + 64, rd.Width - 40, 20), false);
+
+            var ru = new Rectangle(x0, rd.Bottom + 10, ancho, 96);
+            Panel(g, ru);
+            Texto(g, "Actualizaciones", FNombre, CTexto, new Rectangle(ru.X + 20, ru.Y + 14, 300, 22), false);
+            MarcarSi(g, Rectangle.Inflate(ru, -6, -2), "Actualizaciones");
+            Texto(g, "Versión instalada: " + Actualizador.Version, FSub, CGris, new Rectangle(ru.X + 20, ru.Y + 38, ru.Width - 280, 20), false);
+            string est = Actualizador.Descargando ? "Descargando la versión nueva..." : Actualizador.Buscando ? "Buscando..." : Actualizador.Estado;
+            if (!string.IsNullOrEmpty(est))
+                Texto(g, est, FSub, Actualizador.Nueva != null ? CVerde : est.StartsWith("No") ? CRojo : CGris, new Rectangle(ru.X + 20, ru.Y + 64, ru.Width - 40, 20), false);
+            bool hayNueva = Actualizador.Nueva != null;
+            Boton(g, new Rectangle(ru.Right - 20 - 110, ru.Y + 18, 110, 34), "Actualizar", true, hayNueva && !Actualizador.Descargando, AlActualizar);
+            Boton(g, new Rectangle(ru.Right - 20 - 110 - 8 - 110, ru.Y + 18, 110, 34), "Buscar", false, !Actualizador.Buscando, AlBuscarActualizacion);
+        }
+    }
+
+    // Porcentaje con − / + de a 5 (sin barras deslizables)
+    void SelectorPorcentaje(Graphics g, int x, int y, string etiqueta, string nombre, int pred, Color muestra)
+    {
+        int v = AppBandeja.LeerInt(nombre, pred);
+        Texto(g, etiqueta, FMenu, CTexto, new Rectangle(x, y, 230, 32), false);
+        // Mismas columnas que el horario del modo noche
+        var menos = new Rectangle(x + 150 + 32, y, 32, 32);
+        var valor = new Rectangle(menos.Right + 4, y, 64, 32);
+        var mas = new Rectangle(valor.Right + 4, y, 32, 32);
+        foreach (var bt in new[] { menos, mas })
+            using (var path = Dibujo.Redondeado(bt, 6))
+            {
+                using (var b = new SolidBrush(bt.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
+                using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+        Texto(g, "−", FNombre, CTexto, menos, true);
+        Texto(g, "+", FNombre, CTexto, mas, true);
+        Texto(g, v + "%", FNombre, CTexto, valor, true);
+        using (var b = new SolidBrush(muestra)) using (var path = Dibujo.Redondeado(new RectangleF(mas.Right + 14, y + 6, 20, 20), 5)) g.FillPath(b, path);
+        // El rojo nunca puede quedar por encima del amarillo
+        int min = nombre == "IconoAmarillo" ? AppBandeja.LeerInt("IconoRojo", 30) : 5;
+        int max = nombre == "IconoRojo" ? AppBandeja.LeerInt("IconoAmarillo", 50) : 95;
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(menos, () => { AppBandeja.GuardarInt(nombre, Math.Max(min, v - 5)); if (AlCambiarAjuste != null) AlCambiarAjuste("¤"); }));
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(mas, () => { AppBandeja.GuardarInt(nombre, Math.Min(max, v + 5)); if (AlCambiarAjuste != null) AlCambiarAjuste("¤"); }));
+    }
+
+    void SelectorHora(Graphics g, int x, int y, string etiqueta, string nombre, int pred)
+    {
+        int h = AppBandeja.LeerInt(nombre, pred);
+        Texto(g, etiqueta, FMenu, CGris, new Rectangle(x, y, 30, 32), false);
+        var menos = new Rectangle(x + 32, y, 32, 32);
+        var valor = new Rectangle(menos.Right + 4, y, 64, 32);
+        var mas = new Rectangle(valor.Right + 4, y, 32, 32);
+        foreach (var bt in new[] { menos, mas })
+        {
+            using (var path = Dibujo.Redondeado(bt, 6))
+            {
+                using (var b = new SolidBrush(bt.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
+                using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+        }
+        Texto(g, "−", FNombre, CTexto, menos, true);
+        Texto(g, "+", FNombre, CTexto, mas, true);
+        Texto(g, h.ToString("00") + ":00", FNombre, CTexto, valor, true);
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(menos, () => { AppBandeja.GuardarInt(nombre, (h + 23) % 24); if (AlCambiarAjuste != null) AlCambiarAjuste("§"); }));
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(mas, () => { AppBandeja.GuardarInt(nombre, (h + 1) % 24); if (AlCambiarAjuste != null) AlCambiarAjuste("§"); }));
+    }
+
+    // ================= Perfiles =================
+    const int AltoFilaPerfil = 56, AltoEdicion = 214;
+    int AltoPerfiles()
+    {
+        int n = AppBandeja.LeerPerfiles().Count;
+        return 70 + Math.Max(1, n) * AltoFilaPerfil + (PerfilEditando >= 0 && PerfilEditando < n ? AltoEdicion : 0) + 10;
+    }
+
+    static string Resumen(AppBandeja.Perfil p)
+    {
+        var partes = new List<string>();
+        partes.Add(p.Color == -1 ? "Original" : p.Color == -2 ? "Según batería" : "Color");
+        if (p.Ahorro) partes.Add("Ahorro");
+        if (p.Leds) partes.Add("Lucecitas");
+        if (p.Gatillos > 0) partes.Add("Gatillos " + NombresGatillo[p.Gatillos].ToLower());
+        return string.Join(" · ", partes.ToArray());
+    }
+
+    void PintarPerfiles(Graphics g, int x0, int y, int ancho)
+    {
+        var lista = AppBandeja.LeerPerfiles();
+        int activo = AppBandeja.LeerInt("PerfilActivo", -1);
+        var r = new Rectangle(x0, y, ancho, AltoPerfiles());
+        Panel(g, r);
+        Texto(g, "Perfiles", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 200, 22), false);
+        MarcarSi(g, Rectangle.Inflate(r, -6, -2), "Perfiles");
+        Texto(g, "Varias opciones juntas, con un solo clic.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 190, 20), false);
+        Boton(g, new Rectangle(r.Right - 20 - 140, r.Y + 16, 140, 34), "+ Nuevo perfil", true, lista.Count < 4, () =>
+        {
+            var l = AppBandeja.LeerPerfiles();
+            var p = new AppBandeja.Perfil { Nombre = "Perfil " + (l.Count + 1) };
+            var d = Datos.Find(x => x.EsDualSense);
+            if (d != null) { p.Color = AppBandeja.LeerColor(d.Clave); p.Ahorro = AppBandeja.LeerAhorro(d.Clave); p.Leds = AppBandeja.LeerInt("LedsBateria_" + d.Clave, 0) != 0; }
+            l.Add(p); AppBandeja.GuardarPerfiles(l);
+            PerfilEditando = l.Count - 1;
+            if (AlCambiar != null) AlCambiar();
+        });
+        int fy = r.Y + 66;
+        if (lista.Count == 0)
+        {
+            Texto(g, "Todavía no hay perfiles. Tocá \"+ Nuevo perfil\" para guardar la configuración actual.", FSub, CGris, new Rectangle(r.X + 20, fy, r.Width - 40, AltoFilaPerfil), false);
+            return;
+        }
+        for (int i = 0; i < lista.Count; i++)
+        {
+            var p = lista[i]; int ii = i;
+            using (var pen = new Pen(CBorde)) g.DrawLine(pen, r.X + 20, fy, r.Right - 20, fy);
+            // Muestra de color
+            var punto = new Rectangle(r.X + 20, fy + 18, 20, 20);
+            if (p.Color >= 0) using (var b = new SolidBrush(Color.FromArgb(255, (p.Color >> 16) & 255, (p.Color >> 8) & 255, p.Color & 255))) g.FillEllipse(b, punto);
+            else if (p.Color == -2) using (var lg = new LinearGradientBrush(punto, Color.Red, Color.Lime, 0f)) g.FillEllipse(lg, punto);
+            else using (var b = new SolidBrush(Color.FromArgb(40, 80, 255))) g.FillEllipse(b, punto);
+            int anchoTxt = r.Width - 40 - 32 - 256;
+            Texto(g, p.Nombre, FNombre, CTexto, new Rectangle(r.X + 52, fy + 8, anchoTxt, 22), false);
+            Texto(g, Resumen(p), FSub, CGris, new Rectangle(r.X + 52, fy + 30, anchoTxt, 18), false);
+            // Botones: Usar / Editar / Borrar
+            int bx = r.Right - 20;
+            bool confirmar = PerfilABorrar == i && (DateTime.Now - ConfirmarBorrado).TotalSeconds < 4;
+            Boton(g, new Rectangle(bx - 84, fy + 12, 84, 32), confirmar ? "¿Seguro?" : "Borrar", false, true, () =>
+            {
+                if (PerfilABorrar == ii && (DateTime.Now - ConfirmarBorrado).TotalSeconds < 4)
+                {
+                    var l = AppBandeja.LeerPerfiles(); l.RemoveAt(ii); AppBandeja.GuardarPerfiles(l);
+                    int act = AppBandeja.LeerInt("PerfilActivo", -1);
+                    if (act == ii) AppBandeja.GuardarInt("PerfilActivo", -1); else if (act > ii) AppBandeja.GuardarInt("PerfilActivo", act - 1);
+                    PerfilABorrar = -1; PerfilEditando = -1;
+                }
+                else { PerfilABorrar = ii; ConfirmarBorrado = DateTime.Now; }
+                if (AlCambiar != null) AlCambiar();
+            });
+            Boton(g, new Rectangle(bx - 84 - 8 - 78, fy + 12, 78, 32), PerfilEditando == i ? "Cerrar" : "Editar", false, true,
+                () => { PerfilEditando = PerfilEditando == ii ? -1 : ii; if (AlCambiar != null) AlCambiar(); });
+            var bu = new Rectangle(bx - 84 - 8 - 78 - 8 - 76, fy + 12, 76, 32);
+            if (activo == i) Texto(g, "En uso", FBoton, CVerde, bu, true);
+            else Boton(g, bu, "Usar", true, true, () => { if (AlUsarPerfil != null) AlUsarPerfil(ii); });
+            fy += AltoFilaPerfil;
+
+            if (PerfilEditando == i) { PintarEdicionPerfil(g, new Rectangle(r.X + 20, fy, r.Width - 40, AltoEdicion), lista, i); fy += AltoEdicion; }
+        }
+    }
+
+    void PintarEdicionPerfil(Graphics g, Rectangle r, List<AppBandeja.Perfil> lista, int i)
+    {
+        var p = lista[i];
+        Action guardar = () => { AppBandeja.GuardarPerfiles(lista); if (AlCambiar != null) AlCambiar(); };
+        using (var path = Dibujo.Redondeado(r, 8)) using (var b = new SolidBrush(CCaja)) g.FillPath(b, path);
+        int y = r.Y + 10, xl = r.X + 16, xc = r.X + 130;
+        // Nombre (se edita escribiendo en el recuadro)
+        Texto(g, "Nombre", FMenu, CTexto, new Rectangle(xl, y, 110, 32), false);
+        var caja = new Rectangle(xc, y, 240, 32);
+        using (var path = Dibujo.Redondeado(caja, 6))
+        {
+            using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
+            using (var pen = new Pen(caja.Contains(Mouse) ? CAzul : CBordeBoton)) g.DrawPath(pen, path);
+        }
+        Texto(g, p.Nombre + "  ✎", FMenu, CTexto, new Rectangle(caja.X + 10, caja.Y, caja.Width - 16, caja.Height), false);
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(caja, () => { if (AlRenombrar != null) AlRenombrar(i, caja); }));
+        y += 42;
+        // Color
+        Texto(g, "Luz", FMenu, CTexto, new Rectangle(xl, y, 110, 30), false);
+        int px = xc;
+        foreach (var op in new[] { new KeyValuePair<int, string>(-1, "Original"), new KeyValuePair<int, string>(-2, "Según batería") })
+        {
+            var ch = new Rectangle(px, y, op.Key == -1 ? 72 : 104, 30);
+            bool sel = p.Color == op.Key;
+            using (var path = Dibujo.Redondeado(ch, 6))
+            {
+                using (var b = new SolidBrush(sel ? CAzul : ch.Contains(Mouse) ? CSel : CTarjeta)) g.FillPath(b, path);
+                if (!sel) using (var pen = new Pen(CBordeBoton)) g.DrawPath(pen, path);
+            }
+            Texto(g, op.Value, FSub, sel ? Color.White : CTexto, ch, true);
+            int v = op.Key;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(ch, () => { p.Color = v; guardar(); }));
+            px = ch.Right + 8;
+        }
+        px += 6;
+        int paso = Math.Min(30, (r.Right - 12 - px) / Colores.Length);
+        int diam = Math.Min(22, paso - 6);
+        foreach (int col in Colores)
+        {
+            var rr = new Rectangle(px, y + 15 - diam / 2, diam, diam);
+            if (p.Color == col || rr.Contains(Mouse)) using (var pen = new Pen(p.Color == col ? CTexto : CGris, 2f)) g.DrawEllipse(pen, rr.X - 3, rr.Y - 3, rr.Width + 6, rr.Height + 6);
+            using (var b = new SolidBrush(Color.FromArgb(255, (col >> 16) & 255, (col >> 8) & 255, col & 255))) g.FillEllipse(b, rr);
+            int cc = col;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(Rectangle.Inflate(rr, 3, 3), () => { p.Color = cc; guardar(); }));
+            px += paso;
+        }
+        y += 40;
+        LineaInterruptor(g, new Rectangle(xl, y, r.Width - 32, 36), "Modo ahorro (luz tenue)", p.Ahorro, () => { p.Ahorro = !p.Ahorro; guardar(); }); y += 36;
+        LineaInterruptor(g, new Rectangle(xl, y, r.Width - 32, 36), "Lucecitas de jugador = batería", p.Leds, () => { p.Leds = !p.Leds; guardar(); }); y += 42;
+        FilaChips(g, new Rectangle(xl, y, r.Width - 32, 30), "Gatillos", NombresGatillo, p.Gatillos, op => { p.Gatillos = op; guardar(); });
+    }
+
+    // Tiempo con botones − / + de a 15 minutos (sin barras deslizables)
+    void SelectorMinutos(Graphics g, int x, int y, int minutos, bool habilitado)
+    {
+        Texto(g, "Cada", FMenu, habilitado ? CGris : CBorde, new Rectangle(x, y, 40, 32), false);
+        var menos = new Rectangle(x + 42, y, 32, 32);
+        var valor = new Rectangle(menos.Right + 4, y, 98, 32);
+        var mas = new Rectangle(valor.Right + 4, y, 32, 32);
+        foreach (var bt in new[] { menos, mas })
+            using (var path = Dibujo.Redondeado(bt, 6))
+            {
+                using (var b = new SolidBrush(habilitado && bt.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
+                using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+        Color c = habilitado ? CTexto : CGris;
+        Texto(g, "−", FNombre, c, menos, true);
+        Texto(g, "+", FNombre, c, mas, true);
+        Texto(g, Juegos.Horas(minutos * 60), FNombre, c, valor, true);
+        if (!habilitado) return;
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(menos, () => { AppBandeja.GuardarInt("PausaMin", Math.Max(15, minutos - 15)); if (AlCambiar != null) AlCambiar(); }));
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(mas, () => { AppBandeja.GuardarInt("PausaMin", Math.Min(480, minutos + 15)); if (AlCambiar != null) AlCambiar(); }));
+    }
+
+    void PintarResultados(Graphics g, int x0, int ancho)
+    {
+        var res = Resultados();
+        var r = new Rectangle(x0, Arriba, ancho, 56 + Math.Max(1, Math.Min(8, res.Count)) * 46);
+        Panel(g, r);
+        Texto(g, res.Count == 0 ? "No se encontró nada para \"" + Busqueda + "\"" : "Resultados para \"" + Busqueda + "\"", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, r.Width - 40, 22), false);
+        if (res.Count == 0) { Texto(g, "Probá con otra palabra, por ejemplo: luz, sonido, apagar, perfil.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 56, r.Width - 40, 22), false); return; }
+        int y = r.Y + 50;
+        foreach (var e in res.GetRange(0, Math.Min(8, res.Count)))
+        {
+            var fila = new Rectangle(r.X + 10, y, r.Width - 20, 42);
+            bool hover = fila.Contains(Mouse);
+            if (hover) using (var path = Dibujo.Redondeado(fila, 7)) using (var b = new SolidBrush(CSel)) g.FillPath(b, path);
+            int tab = int.Parse(e[1]);
+            Texto(g, e[0], FMenu, CTexto, new Rectangle(fila.X + 10, fila.Y, fila.Width - 160, fila.Height), false);
+            Texto(g, "Ir a " + NombresPestanas[tab] + "  ›", FSub, CAzul, new Rectangle(fila.Right - 150, fila.Y, 140, fila.Height), false);
+            string texto = e[0];
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(fila, () =>
+            {
+                PestanaConfig = tab; Resaltar = texto; ResaltarHasta = DateTime.Now.AddSeconds(3);
+                Busqueda = ""; if (AlLimpiarBusqueda != null) AlLimpiarBusqueda();
+                if (AlCambiar != null) AlCambiar();
+            }));
+            y += 46;
+        }
+    }
+
+    // Interruptor guardado directamente como ajuste (1 = activado)
+    void LineaAjuste(Graphics g, Rectangle r, string texto, string nombre, int predeterminado)
+    {
+        bool activo = AppBandeja.LeerInt(nombre, predeterminado) != 0;
+        LineaInterruptor(g, r, texto, activo, () => { if (AlCambiarAjuste != null) AlCambiarAjuste(nombre + "|" + predeterminado); });
+    }
+
+    // ================= Horas de juego =================
+    void PintarJuegos(Graphics g, int x0, int ancho)
+    {
+        var lista = Juegos.Ordenados();
+        int hoy = 0, semana = 0;
+        foreach (var j in lista) { hoy += j.Hoy; semana += j.Semana; }
+        int y = Arriba, gap = 10, w = (ancho - gap * 2) / 3;
+        Dato(g, new Rectangle(x0, y, w, 84), "Hoy", Juegos.Horas(hoy), "Con el control en uso", CGris);
+        Dato(g, new Rectangle(x0 + w + gap, y, w, 84), "Últimos 7 días", Juegos.Horas(semana), "Por día: ~" + Juegos.Horas(semana / 7), CGris);
+        Dato(g, new Rectangle(x0 + (w + gap) * 2, y, ancho - (w + gap) * 2, 84), "Más jugado", lista.Count > 0 ? lista[0].Nombre : "–",
+            lista.Count > 0 ? Juegos.Horas(lista[0].Semana) + " esta semana" : "Todavía sin datos", CGris);
+        y += 94;
+        if (lista.Count == 0)
+        {
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center })
+            using (var b = new SolidBrush(CGris))
+                g.DrawString("Todavía no hay horas registradas.\nSe cuentan solas mientras jugás con el control conectado.", FVacio, b, new RectangleF(x0, y + 30, ancho, 60), sf);
+            return;
+        }
+        for (int i = 0; i < Math.Min(5, lista.Count); i++)
+        {
+            var j = lista[i];
+            var r = new Rectangle(x0, y, ancho, AltoJuego);
+            Panel(g, r);
+            // Imagen de Steam (o el ícono del juego)
+            var slot = new Rectangle(r.X + 8, r.Y + 8, 146, r.Height - 16);
+            var img = Juegos.ImagenDe(j);
+            using (var path = Dibujo.Redondeado(slot, 7))
+            {
+                var est = g.Save();
+                g.SetClip(path);
+                if (img != null)
+                {
+                    var im = g.InterpolationMode; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                    float esc = Math.Max(slot.Width / (float)img.Width, slot.Height / (float)img.Height);
+                    float iw = img.Width * esc, ih = img.Height * esc;
+                    g.DrawImage(img, slot.X + (slot.Width - iw) / 2, slot.Y + (slot.Height - ih) / 2, iw, ih);
+                    g.InterpolationMode = im;
+                }
+                else
+                {
+                    using (var lg = new LinearGradientBrush(slot, Color.FromArgb(60, 70, 110), Color.FromArgb(30, 32, 48), 45f)) g.FillRectangle(lg, slot);
+                    var ic = Juegos.IconoDe(j);
+                    if (ic != null) g.DrawImage(ic, new Rectangle(slot.X + (slot.Width - 32) / 2, slot.Y + (slot.Height - 32) / 2, 32, 32));
+                    else Texto(g, "\uE7FC", FIcoGrande, Color.White, slot, true);
+                }
+                g.Restore(est);
+            }
+            int xt = slot.Right + 16, wt = r.Right - 20 - 70 - 8 - 120 - 16 - xt;
+            Texto(g, j.Nombre, FNombreGrande, CTexto, new Rectangle(xt, r.Y + 16, wt, 24), false);
+            string ult = j.Ultima.Date == DateTime.Today ? "Hoy" : j.Ultima.Date == DateTime.Today.AddDays(-1) ? "Ayer" : j.Ultima.ToString("dd/MM");
+            Texto(g, "Total " + Juegos.Horas(j.Total) + " · " + ult, FSub, CGris, new Rectangle(xt, r.Y + 44, wt, 20), false);
+
+            // Horas de la semana + botón de luz para este juego
+            using (var sf = new StringFormat { Alignment = StringAlignment.Far })
+            {
+                using (var b = new SolidBrush(CTexto)) g.DrawString(Juegos.Horas(j.Semana), FPorcGrande, b, new RectangleF(r.Right - 20 - 150, r.Y + 12, 150, 28), sf);
+            }
+            int luz = AppBandeja.LeerInt("LuzJuego_" + j.Exe, -1);
+            int gat = AppBandeja.LeerInt("Gatillo_" + j.Exe, 0);
+            string exe = j.Exe;
+            // Botón Gatillos
+            var bgt = new Rectangle(r.Right - 20 - 70 - 8 - 120, r.Y + 46, 120, 26);
+            using (var path = Dibujo.Redondeado(bgt, 6))
+            {
+                using (var b = new SolidBrush(bgt.Contains(Mouse) || JuegoExpandido == exe + "|g" ? CSel : CCaja)) g.FillPath(b, path);
+                using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, gat > 0 ? "Gatillos: " + NombresGatillo[gat] : "Gatillos", FSub, gat > 0 ? CAzul : CTexto, bgt, true);
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(bgt, () => { JuegoExpandido = JuegoExpandido == exe + "|g" ? null : exe + "|g"; if (AlCambiar != null) AlCambiar(); }));
+            // Botón Luz
+            var bl = new Rectangle(r.Right - 20 - 70, r.Y + 46, 70, 26);
+            using (var path = Dibujo.Redondeado(bl, 6))
+            {
+                using (var b = new SolidBrush(bl.Contains(Mouse) || JuegoExpandido == exe ? CSel : CCaja)) g.FillPath(b, path);
+                using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, "Luz", FSub, CTexto, new Rectangle(bl.X + 10, bl.Y, 30, bl.Height), false);
+            var punto = new Rectangle(bl.Right - 26, bl.Y + 6, 14, 14);
+            if (luz >= 0) using (var b = new SolidBrush(Color.FromArgb(255, (luz >> 16) & 255, (luz >> 8) & 255, luz & 255))) g.FillEllipse(b, punto);
+            else using (var p = new Pen(CGris, 1.5f)) { g.DrawEllipse(p, punto); g.DrawLine(p, punto.X + 3, punto.Bottom - 3, punto.Right - 3, punto.Y + 3); }
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(bl, () => { JuegoExpandido = JuegoExpandido == exe ? null : exe; if (AlCambiar != null) AlCambiar(); }));
+            y += AltoJuego + Separacion;
+
+            // Grilla de colores para este juego
+            if (JuegoExpandido == j.Exe)
+            {
+                var rx = new Rectangle(x0 + 20, y - 4, ancho - 40, 46);
+                Texto(g, "Luz del control en este juego:", FSub, CGris, new Rectangle(rx.X, rx.Y, 200, rx.Height), false);
+                int px = rx.X + 206;
+                var sin = new Rectangle(px, rx.Y + 8, 70, 30);
+                using (var path = Dibujo.Redondeado(sin, 6))
+                {
+                    using (var b = new SolidBrush(luz < 0 ? CAzul : sin.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
+                    if (luz >= 0) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+                }
+                Texto(g, "Ninguna", FSub, luz < 0 ? Color.White : CTexto, sin, true);
+                Zonas.Add(new KeyValuePair<Rectangle, Action>(sin, () => { AppBandeja.BorrarValor("LuzJuego_" + exe); if (AlCambioLuzJuego != null) AlCambioLuzJuego(); }));
+                px = sin.Right + 12;
+                int paso = Math.Min(34, (rx.Right - px) / Colores.Length);
+                foreach (int col in Colores)
+                {
+                    var rr = new Rectangle(px, rx.Y + 10, 26, 26);
+                    bool sel = luz == col;
+                    if (sel || rr.Contains(Mouse)) using (var p = new Pen(sel ? CTexto : CGris, 2.2f)) g.DrawEllipse(p, rr.X - 3, rr.Y - 3, rr.Width + 6, rr.Height + 6);
+                    using (var b = new SolidBrush(Color.FromArgb(255, (col >> 16) & 255, (col >> 8) & 255, col & 255))) g.FillEllipse(b, rr);
+                    int cc = col;
+                    Zonas.Add(new KeyValuePair<Rectangle, Action>(Rectangle.Inflate(rr, 3, 3), () => { AppBandeja.GuardarInt("LuzJuego_" + exe, cc); if (AlCambioLuzJuego != null) AlCambioLuzJuego(); }));
+                    px += paso;
+                }
+                y += 54;
+            }
+            // Opciones de gatillos para este juego
+            if (JuegoExpandido == exe + "|g")
+            {
+                var rx = new Rectangle(x0 + 20, y - 4, ancho - 40, 46);
+                FilaChips(g, new Rectangle(rx.X, rx.Y + 8, rx.Width, 30), "Gatillos en este juego:", NombresGatillo, gat,
+                    op => { if (op == 0) AppBandeja.BorrarValor("Gatillo_" + exe); else AppBandeja.GuardarInt("Gatillo_" + exe, op); if (AlCambioGatilloJuego != null) AlCambioGatilloJuego(); });
+                y += 54;
+            }
+        }
+    }
+
+    static readonly string[] NombresGatillo = { "Ninguno", "Suave", "Firme", "Tipo arma" };
+
+    public DateTime ConfirmarReinicio = DateTime.MinValue;
+    void PintarBotones(Graphics g, int x0, int ancho, Dispositivo d)
+    {
+        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", false, true, () => { Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar(); });
+        if (d == null) return;
+        int y = Arriba;
+        var rc = new Rectangle(x0, y, ancho, 64);
+        Panel(g, rc);
+        bool contando = AppBandeja.LeerInt("ContarBotones", 0) != 0;
+        LineaAjuste(g, new Rectangle(rc.X + 20, rc.Y + 14, rc.Width - 40 - 190, 36), "Contar los botones que apretás", "ContarBotones", 0);
+        bool confirmar = (DateTime.Now - ConfirmarReinicio).TotalSeconds < 4;
+        var dd = d;
+        Boton(g, new Rectangle(rc.Right - 20 - 170, rc.Y + 15, 170, 34), confirmar ? "¿Seguro? Tocá otra vez" : "Reiniciar cuentas", false, true, () =>
+        {
+            if ((DateTime.Now - ConfirmarReinicio).TotalSeconds < 4) { Botones.Reiniciar(dd.Clave); ConfirmarReinicio = DateTime.MinValue; }
+            else ConfirmarReinicio = DateTime.Now;
+            if (AlCambiar != null) AlCambiar();
+        });
+        y += 74;
+
+        var r = new Rectangle(x0, y, ancho, 320);
+        Panel(g, r);
+        var c = Botones.De(d.Clave);
+        long max = 1, total = 0; foreach (var v in c) { max = Math.Max(max, v); total += v; }
+        Texto(g, total == 0 ? (contando ? "Todavía no apretaste ningún botón." : "Activá el contador para empezar a medir.") : "Total: " + total.ToString("N0") + " pulsaciones",
+            FSub, CGris, new Rectangle(r.X + 20, r.Y + 12, r.Width - 280, 20), false);
+
+        // Esquema del control: cada botón coloreado según cuánto se usó
+        int cx = r.X + r.Width / 2, top = r.Y + 44;
+        Action<int, Rectangle> B = (i, rr) =>
+        {
+            float t = (float)c[i] / max;
+            Color col = c[i] == 0 ? CCaja : Mezcla(Color.FromArgb(60, 120, 230), Color.FromArgb(240, 70, 60), t);
+            using (var path = Dibujo.Redondeado(rr, 7))
+            {
+                using (var b = new SolidBrush(col)) g.FillPath(b, path);
+                using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            var arriba = new Rectangle(rr.X, rr.Y + 2, rr.Width, rr.Height / 2);
+            var abajo = new Rectangle(rr.X, rr.Y + rr.Height / 2 - 2, rr.Width, rr.Height / 2);
+            Color letra = c[i] == 0 ? CTexto : Color.White;
+            Texto(g, Botones.Nombres[i], i < 8 ? FNombre : FSub, letra, arriba, true);
+            Texto(g, c[i].ToString("N0"), FSub, letra, abajo, true);
+        };
+        int w = 62, h = 44;
+        // Gatillos y bumpers
+        B(10, new Rectangle(cx - 250, top, w, h)); B(8, new Rectangle(cx - 182, top, w, h));
+        B(9, new Rectangle(cx + 120, top, w, h)); B(11, new Rectangle(cx + 188, top, w, h));
+        // Centro: Create, panel, Options
+        B(14, new Rectangle(cx - 110, top, w + 10, h)); B(17, new Rectangle(cx - 34, top, 68, h)); B(15, new Rectangle(cx + 38, top, w + 10, h));
+        // Cruceta
+        int dy = top + 66, dx = cx - 186;
+        B(0, new Rectangle(dx, dy, w, h)); B(2, new Rectangle(dx - 66, dy + 48, w, h)); B(3, new Rectangle(dx + 66, dy + 48, w, h)); B(1, new Rectangle(dx, dy + 96, w, h));
+        // Botones de acción
+        int ax = cx + 124;
+        B(4, new Rectangle(ax, dy, w, h)); B(7, new Rectangle(ax - 66, dy + 48, w, h)); B(5, new Rectangle(ax + 66, dy + 48, w, h)); B(6, new Rectangle(ax, dy + 96, w, h));
+        // PS, Mute y palancas
+        B(16, new Rectangle(cx - 31, dy + 26, w, h)); B(18, new Rectangle(cx - 31, dy + 76, w, h));
+        B(12, new Rectangle(cx - 112, dy + 150, w + 10, h)); B(13, new Rectangle(cx + 40, dy + 150, w + 10, h));
+
+        // Referencia de colores (arriba a la derecha)
+        int ly = r.Y + 12, lx = r.Right - 20 - 236;
+        Texto(g, "Menos", FSub, CGris, new Rectangle(lx, ly, 50, 20), false);
+        for (int i = 0; i < 36; i++)
+            using (var b = new SolidBrush(Mezcla(Color.FromArgb(60, 120, 230), Color.FromArgb(240, 70, 60), i / 35f))) g.FillRectangle(b, lx + 50 + i * 4, ly + 5, 4, 10);
+        Texto(g, "Más", FSub, CGris, new Rectangle(lx + 50 + 150, ly, 40, 20), false);
+    }
+
+    // ================= Estadísticas de carga =================
+    void PintarCargas(Graphics g, int x0, int ancho, Dispositivo d)
+    {
+        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", false, true, () => { Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar(); });
+        if (d == null) return;
+        var l = Cargas.De(d.Clave);
+        int y = Arriba, gap = 10, w = (ancho - gap * 2) / 3;
+        int cant; double total = Cargas.MinutosCompleta(l, out cant);
+        // ¿En qué puerto carga más rápido?
+        var puertos = new List<string>();
+        foreach (var c in l) if (!puertos.Contains(c.Puerto)) puertos.Add(c.Puerto);
+        puertos.Sort();
+        string mejor = "–"; double mejorMin = double.MaxValue;
+        foreach (var p in puertos) { int n; double m = Cargas.MinutosCompleta(l.FindAll(c => c.Puerto == p), out n); if (m > 0 && m < mejorMin) { mejorMin = m; mejor = p; } }
+        Dato(g, new Rectangle(x0, y, w, 84), "Cargas registradas", cant.ToString(), cant == 0 ? "Se guardan solas" : "Desde la primera", CGris);
+        Dato(g, new Rectangle(x0 + w + gap, y, w, 84), "De 0 a 100% tarda", cant == 0 ? "–" : "~" + Historial.Duracion(total / 60), "Promedio", CGris);
+        Dato(g, new Rectangle(x0 + (w + gap) * 2, y, ancho - (w + gap) * 2, 84), "Carga más rápido en", mejor, puertos.Count > 1 ? "Comparando puertos" : "Probá en otro puerto", CGris);
+        y += 94;
+
+        // Comparación por puerto
+        var rp = new Rectangle(x0, y, ancho, 136);
+        Panel(g, rp);
+        Texto(g, "Tiempo de carga completa según el puerto", FNombre, CTexto, new Rectangle(rp.X + 20, rp.Y + 12, rp.Width - 40, 22), false);
+        string[] tipos = { "USB 3.0", "USB 2.0", "Cable USB" };
+        double maxMin = 1; foreach (var t in tipos) { int n; maxMin = Math.Max(maxMin, Cargas.MinutosCompleta(l.FindAll(c => c.Puerto == t), out n)); }
+        int fy = rp.Y + 44;
+        foreach (var t in tipos)
+        {
+            int n; double m = Cargas.MinutosCompleta(l.FindAll(c => c.Puerto == t), out n);
+            if (t == "Cable USB" && n == 0) continue;   // solo si alguna vez no se pudo saber el puerto
+            Texto(g, t, FMenu, CTexto, new Rectangle(rp.X + 20, fy, 110, 26), false);
+            var pista = new RectangleF(rp.X + 130, fy + 10, rp.Width - 130 - 200, 8);
+            using (var path = Dibujo.Redondeado(pista, 4)) using (var b = new SolidBrush(CPista)) g.FillPath(b, path);
+            if (n > 0) using (var path = Dibujo.Redondeado(new RectangleF(pista.X, pista.Y, Math.Max(8, pista.Width * (float)(m / maxMin)), 8), 4)) using (var b = new SolidBrush(t == mejor ? CVerde : CAzul)) g.FillPath(b, path);
+            Texto(g, n == 0 ? "Sin datos" : "~" + Historial.Duracion(m / 60) + " (" + n + (n == 1 ? " carga)" : " cargas)"), FSub, n == 0 ? CGris : CTexto, new Rectangle(rp.Right - 190, fy, 170, 26), false);
+            fy += 30;
+        }
+        y += 146;
+
+        // Últimas cargas
+        var ru = new Rectangle(x0, y, ancho, 46 + 5 * 32);
+        Panel(g, ru);
+        Texto(g, "Últimas cargas", FNombre, CTexto, new Rectangle(ru.X + 20, ru.Y + 12, 200, 22), false);
+        int ly = ru.Y + 44;
+        if (l.Count == 0) Texto(g, "Todavía no hay cargas. Se registran solas cada vez que cargás el control (al menos 20%).", FSub, CGris, new Rectangle(ru.X + 20, ly, ru.Width - 40, 24), false);
+        for (int i = l.Count - 1, k = 0; i >= 0 && k < 5; i--, k++)
+        {
+            var c = l[i];
+            using (var p = new Pen(CBorde)) g.DrawLine(p, ru.X + 20, ly, ru.Right - 20, ly);
+            Texto(g, c.Inicio.ToString("dd/MM HH:mm"), FMenu, CTexto, new Rectangle(ru.X + 20, ly, 120, 32), false);
+            Texto(g, c.Puerto, FMenu, CGris, new Rectangle(ru.X + 150, ly, 110, 32), false);
+            Texto(g, c.Desde + "% → " + c.Hasta + "%", FMenu, CTexto, new Rectangle(ru.X + 270, ly, 120, 32), false);
+            Texto(g, Historial.Duracion((c.Fin - c.Inicio).TotalHours), FMenu, CTexto, new Rectangle(ru.Right - 20 - 120, ly, 120, 32), false);
+            ly += 32;
+        }
+    }
+
+    // ================= Alcance del Bluetooth =================
+    void PintarAlcance(Graphics g, int x0, int ancho, Dispositivo d)
+    {
+        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", false, true, () =>
+        {
+            if (AlCerrarPrueba != null) AlCerrarPrueba();
+            Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar();
+        });
+        ZonasAnimadas.Add(new Rectangle(x0 - 4, Arriba - 4, ancho + 8, 420));
+        var v = Vivo;
+        bool bt = d != null && EsBluetooth != null && EsBluetooth(d.Clave);
+        int y = Arriba, gap = 10, w = (ancho - gap * 2) / 3;
+        if (!bt)
+        {
+            var r0 = new Rectangle(x0, y, ancho, 84);
+            Panel(g, r0);
+            Texto(g, "Conectá el control por Bluetooth para probar el alcance.", FNombre, CTexto, new Rectangle(r0.X + 20, r0.Y + 16, r0.Width - 40, 24), false);
+            Texto(g, "Por cable no hay nada que medir: la conexión no se corta.", FSub, CGris, new Rectangle(r0.X + 20, r0.Y + 44, r0.Width - 40, 20), false);
+            return;
+        }
+        bool sinDatos = v == null || v.UltimaLectura == DateTime.MinValue || (DateTime.Now - v.UltimaLectura).TotalSeconds > 2;
+        int lps = v == null ? 0 : v.LecturasPorSeg, mejor = v == null ? 0 : Math.Max(1, v.MejorPorSeg);
+        int calidad = sinDatos ? 0 : (int)Math.Round(Math.Min(100, lps * 100.0 / mejor));
+        string est; Color ce;
+        if (sinDatos) { est = "Sin señal"; ce = CRojo; }
+        else if (calidad >= 85) { est = "Excelente"; ce = CVerde; }
+        else if (calidad >= 60) { est = "Buena"; ce = CVerde; }
+        else if (calidad >= 35) { est = "Débil"; ce = CAmarillo; }
+        else { est = "Muy débil"; ce = CRojo; }
+        Dato(g, new Rectangle(x0, y, w, 84), "Señal", est, sinDatos ? "Acercate a la PC" : calidad + "% de la mejor", ce);
+        Dato(g, new Rectangle(x0 + w + gap, y, w, 84), "Lecturas por segundo", sinDatos ? "0" : lps.ToString(), "Mejor: " + (v == null ? 0 : v.MejorPorSeg), CGris);
+        int cortes = v == null ? 0 : v.Cortes;
+        Dato(g, new Rectangle(x0 + (w + gap) * 2, y, ancho - (w + gap) * 2, 84), "Cortes", cortes.ToString(), cortes == 0 ? "Ninguno" : "Pausas de más de 0,15 s", cortes == 0 ? CVerde : CAmarillo);
+        y += 94;
+
+        // Gráfico de los últimos 60 segundos
+        var rg = new Rectangle(x0, y, ancho, 230);
+        Panel(g, rg);
+        Texto(g, "Últimos 60 segundos", FNombre, CTexto, new Rectangle(rg.X + 20, rg.Y + 12, 300, 22), false);
+        var area = new Rectangle(rg.X + 20, rg.Y + 46, rg.Width - 40, rg.Height - 76);
+        using (var p = new Pen(CGuia) { DashStyle = DashStyle.Dash }) { g.DrawLine(p, area.X, area.Y, area.Right, area.Y); g.DrawLine(p, area.X, area.Y + area.Height / 2, area.Right, area.Y + area.Height / 2); }
+        using (var p = new Pen(CBorde)) g.DrawLine(p, area.X, area.Bottom, area.Right, area.Bottom);
+        if (v != null && v.PosUltimos > 0)
+        {
+            int n = Math.Min(60, v.PosUltimos);
+            float bwid = area.Width / 60f;
+            for (int i = 0; i < n; i++)
+            {
+                int val = v.Ultimos60[(v.PosUltimos - n + i) % 60];
+                float q = Math.Min(1, val / (float)mejor);
+                float h = Math.Max(2, area.Height * q);
+                Color c = q >= 0.6f ? CVerde : q >= 0.35f ? CAmarillo : CRojo;
+                using (var b = new SolidBrush(c)) g.FillRectangle(b, area.X + (60 - n + i) * bwid + 1, area.Bottom - h, bwid - 2, h);
+            }
+        }
+        Texto(g, "Hace 60 s", FSub, CGris, new Rectangle(area.X, area.Bottom + 4, 100, 18), false);
+        using (var sf = new StringFormat { Alignment = StringAlignment.Far }) using (var b = new SolidBrush(CGris)) g.DrawString("Ahora", FSub, b, new RectangleF(area.Right - 100, area.Bottom + 3, 100, 18), sf);
+        y += 240;
+
+        var ri = new Rectangle(x0, y, ancho, 64);
+        Panel(g, ri);
+        Texto(g, "Cómo probar", FNombre, CTexto, new Rectangle(ri.X + 20, ri.Y + 10, 200, 22), false);
+        Texto(g, "Alejate de a poco. Donde la barra se pone roja o hay cortes, está tu límite.", FSub, CGris, new Rectangle(ri.X + 20, ri.Y + 34, ri.Width - 40, 20), false);
+    }
+
+    static Color Mezcla(Color a, Color b, float t)
+    {
+        t = Math.Max(0, Math.Min(1, t));
+        return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t));
+    }
+
+    // Etiqueta a la izquierda y botones de opción a la derecha, todos del mismo ancho
+    void FilaChips(Graphics g, Rectangle r, string etiqueta, string[] opciones, int elegido, Action<int> accion)
+    {
+        MarcarSi(g, r, etiqueta);
+        int anchoEtiqueta = etiqueta.Length > 20 ? 170 : 150, gap = 8;
+        Texto(g, etiqueta, FMenu, CTexto, new Rectangle(r.X, r.Y, anchoEtiqueta, r.Height), false);
+        int x = r.X + anchoEtiqueta, w = (r.Right - x - gap * (opciones.Length - 1)) / opciones.Length;
+        for (int i = 0; i < opciones.Length; i++)
+        {
+            var bt = new Rectangle(x + i * (w + gap), r.Y, w, r.Height);
+            bool sel = elegido == i;
+            using (var path = Dibujo.Redondeado(bt, 6))
+            {
+                using (var b = new SolidBrush(sel ? CAzul : bt.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
+                if (!sel) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, opciones[i], FSub, sel ? Color.White : CTexto, bt, true);
+            int ii = i;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(bt, () => { if (accion != null) accion(ii); }));
+        }
+    }
+
+    void Panel(Graphics g, Rectangle r)
+    {
+        using (var path = Dibujo.Redondeado(r, 8))
+        {
+            using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
+            using (var p = new Pen(CBorde)) g.DrawPath(p, path);
+        }
+    }
+
+    void LineaInterruptor(Graphics g, Rectangle r, string texto, bool activo, Action accion)
+    {
+        MarcarSi(g, r, texto);
+        using (var p = new Pen(CBorde)) g.DrawLine(p, r.X, r.Y, r.Right, r.Y);
+        bool hover = r.Contains(Mouse);
+        Texto(g, texto, FMenu, CTexto, new Rectangle(r.X, r.Y, r.Width - 60, r.Height), false);
+        Interruptor(g, new RectangleF(r.Right - 44, r.Y + (r.Height - 22) / 2f, 44, 22), activo);
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(r, accion));
+    }
+
+    void Interruptor(Graphics g, RectangleF sw, bool activo)
+    {
+        using (var path = Dibujo.Redondeado(sw, 11))
+        {
+            if (activo) using (var b = new SolidBrush(CAzul)) g.FillPath(b, path);
+            else using (var p = new Pen(CGris, 1.5f)) g.DrawPath(p, path);
+        }
+        float d = activo ? 14 : 12;
+        float cx = activo ? sw.Right - 11 : sw.X + 11;
+        using (var b = new SolidBrush(activo ? Color.White : CGris))
+            g.FillEllipse(b, cx - d / 2, sw.Y + 11 - d / 2, d, d);
+    }
+
+    // ================= Detalle de un control =================
+    public Dispositivo DispositivoDetalle()
+    {
+        if (ClaveDetalle == null) return null;
+        return Datos.Find(x => x.Clave == ClaveDetalle);
+    }
+
+    static readonly int[] Colores = { 0xFF0000, 0xFF6A00, 0xFFD000, 0x00FF40, 0x00D0FF, 0x0040FF, 0x8A00FF, 0xFF00A0 };
+
+    void PintarDetalle(Graphics g, int x0, int ancho, Dispositivo d)
+    {
+        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", false, true, () => { Categoria = Cat.Todos; if (AlCambiar != null) AlCambiar(); });
+        if (d != null)
+        {
+            var dd0 = d;
+            bool bt = EsBluetooth != null && EsBluetooth(d.Clave);
+            Boton(g, new Rectangle(x0 + ancho - 100 - 8 - 100, 22, 100, 34), "Apagar", false, bt, () => { if (AlApagarControl != null) AlApagarControl(dd0.Clave); });
+            Boton(g, new Rectangle(x0 + ancho - 100 - 8 - 100 - 8 - 100, 22, 100, 34), "Buscar", false, true, () => { if (AlBuscarControl != null) AlBuscarControl(dd0.Clave); });
+        }
+        if (d == null)
+        {
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center })
+            using (var b = new SolidBrush(CGris))
+                g.DrawString("El control se desconectó.\nConectalo de nuevo para ver sus datos.", FVacio, b, new RectangleF(x0, Arriba + 30, ancho, 60), sf);
+            return;
+        }
+        int y = Arriba;
+
+        // --- Tres datos principales ---
+        bool propioD, propioC; int sesD, sesC;
+        double vD = Historial.Velocidad(d.Clave, false, out propioD, out sesD);
+        double vC = Historial.Velocidad(d.Clave, true, out propioC, out sesC);
+        int gap = 10, w = (ancho - gap * 3) / 4;
+        string estado = d.Lleno ? "Completa" : d.Cargando ? "Cargando" : "En uso";
+        Dato(g, new Rectangle(x0, y, w, 84), "Batería", d.Porcentaje + "%", estado, d.Cargando || d.Lleno ? CVerde : CGris);
+        var r2 = new Rectangle(x0 + (w + gap), y, w, 84);
+        if (d.Lleno) Dato(g, r2, "Carga completa", "Listo", "Podés desconectarlo", CGris);
+        else if (d.Cargando) Dato(g, r2, "Completa en", "~" + Historial.Duracion((100 - d.Porcentaje) / vC), propioC ? "Según tus cargas" : "Estimación general", CGris);
+        else Dato(g, r2, "Tiempo restante", "~" + Historial.Duracion(d.Porcentaje / vD), propioD ? "Según tu uso" : "Estimación general", CGris);
+        Dato(g, new Rectangle(x0 + (w + gap) * 2, y, w, 84), "Una carga dura", "~" + Historial.Duracion(100 / vD),
+            propioD ? "Medido " + sesD + (sesD == 1 ? " vez" : " veces") : "Se ajusta al jugar", CGris);
+        string estSalud, desde;
+        int salud = Historial.Salud(d.Clave, out estSalud, out desde);
+        Color cs = salud < 0 ? CGris : salud >= 90 ? CVerde : salud >= 75 ? CVerde : salud >= 60 ? CAmarillo : CRojo;
+        Dato(g, new Rectangle(x0 + (w + gap) * 3, y, ancho - (w + gap) * 3, 84), "Salud", salud < 0 ? "Midiendo" : salud + "%",
+            salud < 0 ? "Faltan 2 sesiones" : estSalud, cs);
+        y += 94;
+
+        // --- Historial ---
+        var rh = new Rectangle(x0, y, ancho, 176);
+        Panel(g, rh);
+        Texto(g, "Historial de batería", FNombre, CTexto, new Rectangle(rh.X + 20, rh.Y + 12, 250, 24), false);
+        string[] rangos = { "24 horas", "7 días" };
+        for (int i = 0; i < 2; i++)
+        {
+            var bt = new Rectangle(rh.Right - 20 - (2 - i) * 92 + (i == 0 ? -6 : 0), rh.Y + 10, 86, 28);
+            bool sel = RangoHistorial == i;
+            using (var path = Dibujo.Redondeado(bt, 6))
+            {
+                using (var b = new SolidBrush(sel ? CAzul : bt.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
+                if (!sel) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, rangos[i], FSub, sel ? Color.White : CTexto, bt, true);
+            int ii = i;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(bt, () => { RangoHistorial = ii; if (AlCambiar != null) AlCambiar(); }));
+        }
+        Grafico(g, new Rectangle(rh.X + 52, rh.Y + 48, rh.Width - 72, rh.Height - 78), d);
+        y += 186;
+
+        // --- Luz del control ---
+        var rc = new Rectangle(x0, y, ancho, 190);
+        Panel(g, rc);
+        Texto(g, "Luz del control", FNombre, CTexto, new Rectangle(rc.X + 20, rc.Y + 12, 250, 22), false);
+        Texto(g, "Se guarda para este control y se aplica cada vez que se conecta.", FSub, CGris, new Rectangle(rc.X + 20, rc.Y + 34, rc.Width - 40, 20), false);
+        int actual = AppBandeja.LeerColor(d.Clave);
+        int cy = rc.Y + 62;
+        var dd = d;
+        int px = rc.X + 20;
+        foreach (var op in new[] { new KeyValuePair<int, string>(-1, "Original"), new KeyValuePair<int, string>(-2, "Según batería") })
+        {
+            var ch = new Rectangle(px, cy, op.Key == -1 ? 84 : 112, 30);
+            bool sel = actual == op.Key;
+            using (var path = Dibujo.Redondeado(ch, 6))
+            {
+                using (var b = new SolidBrush(sel ? CAzul : ch.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
+                if (!sel) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, op.Value, FSub, sel ? Color.White : CTexto, ch, true);
+            int val = op.Key;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(ch, () => { if (AlElegirColor != null) AlElegirColor(dd, val); }));
+            px = ch.Right + 10;
+        }
+        px += 6;
+        int paso = Math.Max(34, Math.Min(40, (rc.Right - 20 - px + 4) / Colores.Length));
+        foreach (int col in Colores)
+        {
+            var rr = new Rectangle(px, cy + 1, 28, 28);
+            bool sel = actual == col, hov = rr.Contains(Mouse);
+            if (sel || hov) using (var p = new Pen(sel ? CTexto : CGris, 2.5f)) g.DrawEllipse(p, rr.X - 3, rr.Y - 3, rr.Width + 6, rr.Height + 6);
+            using (var b = new SolidBrush(Color.FromArgb(255, (col >> 16) & 255, (col >> 8) & 255, col & 255))) g.FillEllipse(b, rr);
+            using (var p = new Pen(Color.FromArgb(70, 0, 0, 0))) g.DrawEllipse(p, rr);
+            int cc = col;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(Rectangle.Inflate(rr, 3, 3), () => { if (AlElegirColor != null) AlElegirColor(dd, cc); }));
+            px += paso;
+        }
+        LineaInterruptor(g, new Rectangle(rc.X + 20, rc.Y + 104, rc.Width - 40, 40), "Modo ahorro: luz tenue y luces de jugador apagadas",
+            AppBandeja.LeerAhorro(d.Clave), () => { if (AlCambiarAhorro != null) AlCambiarAhorro(dd); });
+        LineaAjuste(g, new Rectangle(rc.X + 20, rc.Y + 144, rc.Width - 40, 40), "Lucecitas de jugador: mostrar la batería (1 a 5)", "LedsBateria_" + d.Clave, 0);
+        y += 200;
+
+        // --- Prueba del control ---
+        // Herramientas: prueba en vivo, botones más usados, cargas y alcance del Bluetooth
+        var rt = new Rectangle(x0, y, ancho, AltoFila);
+        Panel(g, rt);
+        Texto(g, "Herramientas", FNombre, CTexto, new Rectangle(rt.X + 20, rt.Y, 120, rt.Height), false);
+        int bw = 92, bx = rt.Right - 20 - bw * 4 - 8 * 3;
+        Boton(g, new Rectangle(bx, rt.Y + 17, bw, 34), "Cargas", false, true, () => { Categoria = Cat.Cargas; if (AlCambiar != null) AlCambiar(); });
+        Boton(g, new Rectangle(bx + (bw + 8), rt.Y + 17, bw, 34), "Alcance", false, true, () => { if (AlAbrirAlcance != null) AlAbrirAlcance(); });
+        Boton(g, new Rectangle(bx + (bw + 8) * 2, rt.Y + 17, bw, 34), "Botones", false, true, () => { Categoria = Cat.Botones; if (AlCambiar != null) AlCambiar(); });
+        Boton(g, new Rectangle(bx + (bw + 8) * 3, rt.Y + 17, bw, 34), "Probar", true, true, AlAbrirPrueba);
+    }
+
+    void Dato(Graphics g, Rectangle r, string titulo, string valor, string pie, Color colPie)
+    {
+        Panel(g, r);
+        Texto(g, titulo, FSub, CGris, new Rectangle(r.X + 16, r.Y + 10, r.Width - 24, 18), false);
+        Texto(g, valor, FValor, CTexto, new Rectangle(r.X + 16, r.Y + 30, r.Width - 24, 28), false);
+        Texto(g, pie, FSub, colPie, new Rectangle(r.X + 16, r.Y + 58, r.Width - 24, 18), false);
+    }
+
+    void Grafico(Graphics g, Rectangle r, Dispositivo d)
+    {
+        // Líneas guía 0 / 50 / 100 %
+        using (var p = new Pen(CGuia) { DashStyle = DashStyle.Dash })
+            for (int i = 0; i <= 2; i++) { float yy = r.Bottom - r.Height * i / 2f; g.DrawLine(p, r.X, yy, r.Right, yy); }
+        for (int i = 0; i <= 2; i++)
+        {
+            float yy = r.Bottom - r.Height * i / 2f;
+            Texto(g, (i * 50) + "%", FSub, CGris, new Rectangle(r.X - 46, (int)yy - 9, 40, 18), false);
+        }
+        var fin = DateTime.Now;
+        var ini = RangoHistorial == 0 ? fin.AddHours(-24) : fin.AddDays(-7);
+        Texto(g, RangoHistorial == 0 ? "Hace 24 h" : "Hace 7 días", FSub, CGris, new Rectangle(r.X, r.Bottom + 6, 120, 18), false);
+        using (var sf = new StringFormat { Alignment = StringAlignment.Far })
+        using (var b = new SolidBrush(CGris)) g.DrawString("Ahora", FSub, b, new RectangleF(r.Right - 100, r.Bottom + 5, 100, 18), sf);
+
+        var l = Historial.De(d.Clave);
+        Func<DateTime, float> X = t => r.X + (float)((t - ini).TotalSeconds / (fin - ini).TotalSeconds) * r.Width;
+        Func<int, float> Y = pc => r.Bottom - r.Height * Math.Max(0, Math.Min(100, pc)) / 100f;
+        bool hay = false;
+        Muestra[] copia;
+        lock (l) copia = l.ToArray();
+        for (int i = 0; i < copia.Length; i++)
+        {
+            var m = copia[i];
+            if (m.E == 3) continue;
+            DateTime t1 = i + 1 < copia.Length ? copia[i + 1].T : fin;
+            if (t1 < ini) continue;
+            DateTime t0 = m.T < ini ? ini : m.T;
+            float xa = X(t0), xb = Math.Max(xa + 1, X(t1)), yv = Y(m.P);
+            Color c = m.E == 0 ? CAzul : CVerde;
+            using (var br = new SolidBrush(Color.FromArgb(40, c))) g.FillRectangle(br, xa, yv, xb - xa, r.Bottom - yv);
+            using (var p = new Pen(c, 2.2f)) g.DrawLine(p, xa, yv, xb, yv);
+            // Unión vertical con el siguiente punto si sigue conectado
+            if (i + 1 < copia.Length && copia[i + 1].E != 3 && copia[i + 1].T >= ini)
+                using (var p = new Pen(c, 2.2f)) g.DrawLine(p, xb, yv, xb, Y(copia[i + 1].P));
+            hay = true;
+        }
+        if (!hay)
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
+            using (var b = new SolidBrush(CGris))
+                g.DrawString("Todavía no hay datos de este período.\nSe guardan solos mientras usás el control.", FSub, b, r, sf);
+        // Referencias de color
+        using (var b = new SolidBrush(CAzul)) g.FillEllipse(b, r.X + r.Width / 2 - 80, r.Bottom + 10, 9, 9);
+        Texto(g, "En uso", FSub, CGris, new Rectangle(r.X + r.Width / 2 - 66, r.Bottom + 5, 60, 18), false);
+        using (var b = new SolidBrush(CVerde)) g.FillEllipse(b, r.X + r.Width / 2 + 4, r.Bottom + 10, 9, 9);
+        Texto(g, "Cargando", FSub, CGris, new Rectangle(r.X + r.Width / 2 + 18, r.Bottom + 5, 80, 18), false);
+    }
+
+    // ================= Prueba del control en vivo =================
+    void PintarPrueba(Graphics g, int x0, int ancho)
+    {
+        Boton(g, new Rectangle(x0 + ancho - 110, 22, 110, 34), "Volver", false, true, () =>
+        {
+            if (AlCerrarPrueba != null) AlCerrarPrueba();
+            Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar();
+        });
+        ZonasAnimadas.Add(new Rectangle(x0 - 4, Arriba - 4, ancho + 8, 510));
+        var v = Vivo;
+        bool ok = v != null && v.Recibiendo;
+        int y = Arriba;
+        int w = (ancho - 10) / 2;
+        Palanca(g, new Rectangle(x0, y, w, 190), "Palanca izquierda", ok ? v.LX : 128, ok ? v.LY : 128, ok && (v.B1 & 0x40) != 0, ok);
+        Palanca(g, new Rectangle(x0 + w + 10, y, ancho - w - 10, 190), "Palanca derecha", ok ? v.RX : 128, ok ? v.RY : 128, ok && (v.B1 & 0x80) != 0, ok);
+        y += 200;
+
+        // Gatillos
+        var rg = new Rectangle(x0, y, ancho, 74);
+        Panel(g, rg);
+        Texto(g, "Gatillos", FNombre, CTexto, new Rectangle(rg.X + 20, rg.Y + 10, 200, 22), false);
+        {
+            var zr = new Rectangle(rg.Right - 20 - 190, rg.Y + 6, 190, 30);
+            Texto(g, "Resistencia adaptativa", FSub, CTexto, new Rectangle(zr.X, zr.Y, 140, zr.Height), false);
+            Interruptor(g, new RectangleF(zr.Right - 44, zr.Y + 4, 44, 22), GatillosActivos);
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(zr, AlGatillos));
+        }
+        int wb = (ancho - 40 - 20) / 2;
+        Gatillo(g, new Rectangle(rg.X + 20, rg.Y + 40, wb, 22), "L2", ok ? v.L2 : 0);
+        Gatillo(g, new Rectangle(rg.X + 40 + wb, rg.Y + 40, wb, 22), "R2", ok ? v.R2 : 0);
+        y += 84;
+
+        // Botones
+        var rb = new Rectangle(x0, y, ancho, 120);
+        Panel(g, rb);
+        Texto(g, ok ? "Botones" : "Botones (esperando datos...)", FNombre, ok ? CTexto : CGris, new Rectangle(rb.X + 20, rb.Y + 10, 260, 22), false);
+        Boton(g, new Rectangle(rb.Right - 20 - 120, rb.Y + 6, 120, 28), "Vibrar derecha", false, true, () => { if (AlVibrar != null) AlVibrar(1); });
+        Boton(g, new Rectangle(rb.Right - 20 - 120 - 8 - 120, rb.Y + 6, 120, 28), "Vibrar izquierda", false, true, () => { if (AlVibrar != null) AlVibrar(0); });
+        int hat = ok ? v.B0 & 0x0F : 8, b0 = ok ? v.B0 : 0, b1 = ok ? v.B1 : 0, b2 = ok ? v.B2 : 0;
+        var nombres = new[] { "↑", "↓", "←", "→", "△", "○", "✕", "□", "L1", "R1", "L3", "R3", "Create", "Options", "PS", "Panel", "Mute", "L2", };
+        var activos = new[] {
+            hat == 7 || hat == 0 || hat == 1, hat == 3 || hat == 4 || hat == 5, hat == 5 || hat == 6 || hat == 7, hat == 1 || hat == 2 || hat == 3,
+            (b0 & 0x80) != 0, (b0 & 0x40) != 0, (b0 & 0x20) != 0, (b0 & 0x10) != 0,
+            (b1 & 0x01) != 0, (b1 & 0x02) != 0, (b1 & 0x40) != 0, (b1 & 0x80) != 0,
+            (b1 & 0x10) != 0, (b1 & 0x20) != 0, (b2 & 0x01) != 0, (b2 & 0x02) != 0, (b2 & 0x04) != 0, false };
+        int porFila = 9, bw = (ancho - 40 - (porFila - 1) * 6) / porFila;
+        for (int i = 0; i < 17; i++)
+        {
+            int fila = i / porFila, col = i % porFila;
+            var br = new Rectangle(rb.X + 20 + col * (bw + 6), rb.Y + 42 + fila * 37, bw, 31);
+            using (var path = Dibujo.Redondeado(br, 6))
+            {
+                using (var b = new SolidBrush(activos[i] ? CAzul : CCaja)) g.FillPath(b, path);
+                if (!activos[i]) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, nombres[i], i < 8 ? FNombre : FSub, activos[i] ? Color.White : CTexto, br, true);
+        }
+        y += 130;
+
+        // Latencia: cada cuánto llega una lectura nueva del control
+        var rl = new Rectangle(x0, y, ancho, 74);
+        Panel(g, rl);
+        Texto(g, "Latencia de la conexión", FNombre, CTexto, new Rectangle(rl.X + 20, rl.Y + 12, 260, 22), false);
+        string expl = "Cada cuánto llega una lectura. Menos es mejor.";
+        Texto(g, expl, FSub, CGris, new Rectangle(rl.X + 20, rl.Y + 38, rl.Width - 220, 20), false);
+        string val = "–", sub = "Midiendo...";
+        Color cl = CGris;
+        if (ok && v.IntervaloMs > 0)
+        {
+            val = v.IntervaloMs.ToString("0.0") + " ms";
+            sub = (v.PorBluetooth ? "Bluetooth" : "Cable") + " · " + Math.Round(1000 / v.IntervaloMs) + " lecturas/s";
+            cl = v.IntervaloMs <= 5 ? CVerde : v.IntervaloMs <= 10 ? CAmarillo : CRojo;
+        }
+        using (var sf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
+        {
+            using (var b = new SolidBrush(cl)) g.DrawString(val, FPorcGrande, b, new RectangleF(rl.Right - 200, rl.Y + 8, 180, 30), sf);
+            using (var b = new SolidBrush(CGris)) g.DrawString(sub, FSub, b, new RectangleF(rl.Right - 220, rl.Y + 40, 200, 20), sf);
+        }
+    }
+
+    void Palanca(Graphics g, Rectangle r, string titulo, int x, int y, bool presionada, bool ok)
+    {
+        Panel(g, r);
+        Texto(g, titulo, FNombre, CTexto, new Rectangle(r.X + 16, r.Y + 10, r.Width - 32, 22), false);
+        float rad = 50, cx = r.X + 16 + rad + 4, cy = r.Y + 44 + rad + 4;
+        using (var b = new SolidBrush(CCaja)) g.FillEllipse(b, cx - rad, cy - rad, rad * 2, rad * 2);
+        using (var p = new Pen(CBordeBoton)) g.DrawEllipse(p, cx - rad, cy - rad, rad * 2, rad * 2);
+        using (var p = new Pen(CBordeBoton) { DashStyle = DashStyle.Dot }) { g.DrawLine(p, cx - rad, cy, cx + rad, cy); g.DrawLine(p, cx, cy - rad, cx, cy + rad); }
+        float zm = rad * 0.08f;
+        using (var p = new Pen(Color.FromArgb(120, CVerde))) g.DrawEllipse(p, cx - zm, cy - zm, zm * 2, zm * 2);
+        float dx = (x - 127.5f) / 127.5f, dy = (y - 127.5f) / 127.5f;
+        double mag = Math.Min(1, Math.Sqrt(dx * dx + dy * dy));
+        float px = cx + dx * rad, py = cy + dy * rad;
+        using (var b = new SolidBrush(presionada ? CTexto : CAzul)) g.FillEllipse(b, px - 8, py - 8, 16, 16);
+
+        int tx = (int)(cx + rad + 20), tw = r.Right - 12 - tx;
+        Texto(g, "Desplazamiento", FSub, CGris, new Rectangle(tx, r.Y + 52, tw, 18), false);
+        Texto(g, ok ? (int)Math.Round(mag * 100) + "%" : "–", FPorcGrande, CTexto, new Rectangle(tx, r.Y + 72, tw, 28), false);
+        string est; Color c;
+        if (!ok) { est = "Sin datos"; c = CGris; }
+        else if (mag > 0.35) { est = "En movimiento"; c = CGris; }
+        else if (mag > 0.12) { est = "Drift"; c = CRojo; }
+        else if (mag > 0.06) { est = "Drift leve"; c = CAmarillo; }
+        else { est = "Sin drift"; c = CVerde; }
+        Texto(g, est, FNombre, c, new Rectangle(tx, r.Y + 104, tw, 22), false);
+        Texto(g, "Soltala para medir", FSub, CGris, new Rectangle(tx, r.Y + 128, tw, 18), false);
+    }
+
+    void Gatillo(Graphics g, Rectangle r, string nombre, int valor)
+    {
+        Texto(g, nombre, FNombre, CTexto, new Rectangle(r.X, r.Y, 30, r.Height), false);
+        var pista = new RectangleF(r.X + 34, r.Y + 7, r.Width - 34 - 48, 8);
+        using (var path = Dibujo.Redondeado(pista, 4)) using (var b = new SolidBrush(CPista)) g.FillPath(b, path);
+        float w = pista.Width * valor / 255f;
+        if (w > 1) using (var path = Dibujo.Redondeado(new RectangleF(pista.X, pista.Y, w, pista.Height), 4)) using (var b = new SolidBrush(CAzul)) g.FillPath(b, path);
+        using (var sf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
+        using (var b = new SolidBrush(CTexto)) g.DrawString((int)Math.Round(valor * 100 / 255.0) + "%", FSub, b, new RectangleF(r.Right - 46, r.Y, 46, r.Height), sf);
+    }
+
+    void FilaBoton(Graphics g, Rectangle r, string titulo, string desc, string boton, Action accion)
+    {
+        MarcarSi(g, Rectangle.Inflate(r, -6, -2), titulo);
+        using (var path = Dibujo.Redondeado(r, 8))
+        {
+            using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
+            using (var p = new Pen(CBorde)) g.DrawPath(p, path);
+        }
+        Texto(g, titulo, FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 13, r.Width - 150, 22), false);
+        Texto(g, desc, FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 150, 20), false);
+        Boton(g, new Rectangle(r.Right - 20 - 110, r.Y + (r.Height - 34) / 2, 110, 34), boton, true, true, accion);
+    }
+
+    // Botón propio: principal (azul) o secundario (con borde)
+    void Boton(Graphics g, Rectangle bt, string texto, bool principal, bool habilitado, Action accion)
+    {
+        bool hover = habilitado && bt.Contains(Mouse);
+        using (var path = Dibujo.Redondeado(bt, 6))
+        {
+            if (principal)
+            {
+                Color c = !habilitado ? Color.FromArgb(62, 72, 92) : hover ? Color.FromArgb(100, 160, 250) : CAzul;
+                using (var b = new SolidBrush(c)) g.FillPath(b, path);
+            }
+            else
+            {
+                using (var b = new SolidBrush(hover ? CSel : CTarjeta)) g.FillPath(b, path);
+                using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+        }
+        Texto(g, texto, FBoton, !habilitado ? CGris : principal ? Color.White : CTexto, bt, true);
+        if (habilitado && accion != null) Zonas.Add(new KeyValuePair<Rectangle, Action>(bt, accion));
+    }
+
+    void PintarAgregar(Graphics g, int x0, int ancho)
+    {
+        Boton(g, new Rectangle(x0 + ancho - 200, 22, 200, 34), "Bluetooth de Windows", false, true, AlAbrirBT);
+
+        // Instrucciones + botón Buscar
+        int y = Arriba, altoInfo = 96;
+        var r = new Rectangle(x0, y, ancho, altoInfo);
+        using (var path = Dibujo.Redondeado(r, 8))
+        {
+            using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
+            using (var p = new Pen(CBorde)) g.DrawPath(p, path);
+        }
+        int anchoTxt = ancho - 40 - 130;
+        Texto(g, "Poné el dispositivo en modo de emparejamiento", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, anchoTxt, 22), false);
+        Texto(g, "DualSense: mantené PS + Create hasta que la luz parpadee.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 40, anchoTxt, 20), false);
+        Texto(g, "Otros aparatos: usá su botón de Bluetooth (mirá su manual).", FSub, CGris, new Rectangle(r.X + 20, r.Y + 62, anchoTxt, 20), false);
+        Boton(g, new Rectangle(r.Right - 20 - 120, r.Y + (altoInfo - 36) / 2, 120, 36), Buscando ? "Buscando..." : "Buscar", true, !Buscando, AlBuscar);
+
+        y += altoInfo + 22;
+        string msj = null;
+        if (Buscando && Encontrados.Count == 0) msj = "Buscando dispositivos cercanos. Puede tardar unos 10 segundos...";
+        else if (!Buscando && Emparejar.SinBluetooth) msj = "No se encontró Bluetooth en esta PC, o está apagado.";
+        else if (!Buscando && BuscoUnaVez && Encontrados.Count == 0) msj = "No se encontraron dispositivos. Verificá que esté en modo de emparejamiento y volvé a buscar.";
+        else if (!BuscoUnaVez) msj = "Tocá Buscar para ver los dispositivos cercanos.";
+        if (msj != null)
+        {
+            using (var sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Near })
+            using (var b = new SolidBrush(CGris))
+                g.DrawString(msj, FVacio, b, new RectangleF(x0, y + 10, ancho, 60), sf);
+            return;
+        }
+        foreach (var e in Encontrados.ToArray())
+        {
+            var t = new Rectangle(x0, y, ancho, AltoFila);
+            using (var path = Dibujo.Redondeado(t, 8))
+            {
+                using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
+                using (var p = new Pen(CBorde)) g.DrawPath(p, path);
+            }
+            var caja = new Rectangle(t.X + 14, t.Y + (t.Height - 40) / 2, 40, 40);
+            using (var path = Dibujo.Redondeado(caja, 7)) using (var b = new SolidBrush(CCaja)) g.FillPath(b, path);
+            Texto(g, Glifos[e.Categoria], FIcoTarjeta, CTexto, caja, true);
+            int xt = caja.Right + 14, at = ancho - (xt - x0) - 20 - 140 - 16;
+            Color col = e.Estado == 2 ? CVerde : e.Estado == 3 ? CRojo : CGris;
+            Texto(g, e.Nombre, FNombre, CTexto, new Rectangle(xt, t.Y + 13, at, 22), false);
+            Texto(g, Tipos[e.Categoria] + " · " + e.Detalle, FSub, col, new Rectangle(xt, t.Y + 36, at, 20), false);
+            var bt = new Rectangle(t.Right - 20 - 140, t.Y + (t.Height - 34) / 2, 140, 34);
+            var ee = e;
+            if (e.Estado == 2) Texto(g, "Conectado", FNombre, CVerde, bt, true);
+            else Boton(g, bt, e.Estado == 1 ? "Conectando..." : e.Estado == 3 ? "Reintentar" : "Conectar", true, e.Estado != 1,
+                () => { if (AlConectar != null) AlConectar(ee); });
+            y += AltoFila + Separacion;
+        }
+    }
+
+    void FilaConfig(Graphics g, Rectangle r, string titulo, string desc, bool activo, Action accion)
+    {
+        using (var path = Dibujo.Redondeado(r, 8))
+        {
+            using (var b = new SolidBrush(r.Contains(Mouse) ? CSel : CTarjeta)) g.FillPath(b, path);
+            using (var p = new Pen(CBorde)) g.DrawPath(p, path);
+        }
+        Texto(g, titulo, FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 13, r.Width - 110, 22), false);
+        Texto(g, desc, FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 110, 20), false);
+
+        // Interruptor propio
+        var sw = new RectangleF(r.Right - 20 - 44, r.Y + (r.Height - 22) / 2f, 44, 22);
+        using (var path = Dibujo.Redondeado(sw, 11))
+        {
+            if (activo) using (var b = new SolidBrush(CAzul)) g.FillPath(b, path);
+            else using (var p = new Pen(CGris, 1.5f)) g.DrawPath(p, path);
+        }
+        float d = activo ? 14 : 12;
+        float cx = activo ? sw.Right - 11 : sw.X + 11;
+        using (var b = new SolidBrush(activo ? Color.White : CGris))
+            g.FillEllipse(b, cx - d / 2, sw.Y + 11 - d / 2, d, d);
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(r, accion));
+    }
+
+    static void Texto(Graphics g, string s, Font f, Color c, Rectangle r, bool centrado)
+    {
+        var fl = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine
+                 | (centrado ? TextFormatFlags.HorizontalCenter : TextFormatFlags.Left) | TextFormatFlags.NoPadding;
+        TextRenderer.DrawText(g, s, f, r, c, fl);
+    }
+}
+
+class Ventana : Form
+{
+    readonly Interfaz ui = new Interfaz();
+    readonly AppBandeja app;
+
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+
+    public Ventana(AppBandeja app)
+    {
+        this.app = app;
+        Text = "Batería de dispositivos";
+        StartPosition = FormStartPosition.Manual;
+        FormBorderStyle = FormBorderStyle.FixedSingle;
+        MaximizeBox = false;
+
+        DoubleBuffered = true;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw, true);
+        AutoScaleMode = AutoScaleMode.None;
+        try
+        {
+            // Ícono de la ventana: el de la carpeta "Íconos" si está, si no el que trae el programa
+            string ico = System.IO.Path.Combine(Juegos.CarpetaIconos, "BateriaDualSense.ico");
+            Icon = System.IO.File.Exists(ico) ? new Icon(ico) : Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+        }
+        catch { try { Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { } }
+        ClientSize = Escalar(new Size(820, 470));
+
+        ui.Inicio = AppBandeja.InicioActivado();
+        ui.Aviso = AppBandeja.AvisoActivado();
+        ui.Completo = AppBandeja.CompletoActivado();
+        ui.AlCambiarCompleto = () => { app.CambiarCompleto(); ui.Completo = AppBandeja.CompletoActivado(); Invalidate(); };
+        ui.AlCambiar = () =>
+        {
+            if (ui.Categoria != Cat.Prueba && ui.Categoria != Cat.Alcance) DetenerPrueba();   // la lectura en vivo solo corre en la prueba y el alcance
+            AjustarAlto(); RevisarAnimacion(); Invalidate();
+        };
+        ui.AlCambiarInicio = () => { app.CambiarInicio(); ui.Inicio = AppBandeja.InicioActivado(); Invalidate(); };
+        ui.AlProbar = () => app.ProbarAviso();
+        ui.Prolongado = AppBandeja.ProlongadoActivado();
+        ui.AlCambiarProlongado = () => { app.CambiarProlongado(); ui.Prolongado = AppBandeja.ProlongadoActivado(); Invalidate(); };
+        ui.AlElegirColor = (d, rgb) => { AppBandeja.GuardarColor(d.Clave, rgb); app.ReaplicarLuz(d.Clave); Invalidate(); };
+        ui.AlCambiarAhorro = d => { AppBandeja.GuardarAhorro(d.Clave, !AppBandeja.LeerAhorro(d.Clave)); app.ReaplicarLuz(d.Clave); Invalidate(); };
+        ui.Atajo = AppBandeja.AtajoActivado();
+        ui.AlCambiarAtajo = () => { app.CambiarAtajo(); ui.Atajo = AppBandeja.AtajoActivado(); Invalidate(); };
+        ui.Tema = AppBandeja.LeerTema();
+        ui.AlElegirTema = i => { AppBandeja.GuardarTema(i); ui.Tema = i; AplicarTema(); };
+        AplicarTema();
+        Microsoft.Win32.SystemEvents.UserPreferenceChanged += CambioDeWindows;
+        ui.Vivo = vivo;
+        ui.AlAbrirPrueba = () =>
+        {
+            var d = ui.DispositivoDetalle();
+            if (d == null) return;
+            vivo.Iniciar(d.Ruta);
+            ui.Categoria = Cat.Prueba;
+            AjustarAlto(); RevisarAnimacion(); Invalidate();
+        };
+        ui.AlCerrarPrueba = () => DetenerPrueba();
+        ui.AlAbrirAlcance = () =>
+        {
+            var d = ui.DispositivoDetalle();
+            if (d == null) return;
+            vivo.Iniciar(d.Ruta);
+            ui.Categoria = Cat.Alcance;
+            AjustarAlto(); RevisarAnimacion(); Invalidate();
+        };
+        ui.EsBluetooth = clave => app.EsBluetooth(clave);
+        ui.AlBuscarControl = clave => app.Buscar(clave);
+        ui.AlApagarControl = clave => { app.ApagarControl(clave); ui.Categoria = Cat.Todos; AjustarAlto(); Invalidate(); };
+        ui.AlCambiarAjuste = dato =>
+        {
+            if (dato == "§") { app.ReaplicarTodas(); Invalidate(); return; }   // cambió el horario del modo noche
+            if (dato == "¤") { app.RefrescarIcono(); Invalidate(); return; }   // cambiaron los colores del ícono
+            var p = dato.Split('|');
+            int pred = int.Parse(p[1]);
+            AppBandeja.GuardarInt(p[0], AppBandeja.LeerInt(p[0], pred) != 0 ? 0 : 1);
+            if (p[0] == "Microfono" || p[0] == "AtajosControl" || p[0] == "ContarBotones" || p[0] == "PanelRapido") app.RevisarModoMicrofono();
+            if (p[0] == "Noche" || p[0].StartsWith("LedsBateria_")) app.ReaplicarTodas();
+            Invalidate();
+        };
+        ui.AlVibrar = lado =>
+        {
+            var d = ui.DispositivoDetalle(); if (d == null) return;
+            string ruta = d.Ruta;
+            new System.Threading.Thread(() => { try { DualSense.Vibrar(ruta, lado == 0 ? 255 : 0, lado == 1 ? 255 : 0); System.Threading.Thread.Sleep(800); DualSense.Vibrar(ruta, 0, 0); } catch { } }) { IsBackground = true }.Start();
+        };
+        ui.AlGatillos = () =>
+        {
+            var d = ui.DispositivoDetalle(); if (d == null) return;
+            ui.GatillosActivos = !ui.GatillosActivos;
+            bool si = ui.GatillosActivos; string ruta = d.Ruta;
+            Task.Factory.StartNew(() => { try { DualSense.Gatillos(ruta, si); } catch { } });
+            Invalidate();
+        };
+        ui.AlCambioLuzJuego = () => { app.ReaplicarTodas(); Invalidate(); };
+        ui.AlCambioGatilloJuego = () => { app.ReaplicarGatillos(); Invalidate(); };
+        ui.AlUsarPerfil = i => app.UsarPerfil(i);
+        ui.AlBuscarActualizacion = () => { app.BuscarActualizacion(true); Invalidate(); };
+        ui.AlActualizar = () => app.InstalarActualizacion();
+        ui.AlRenombrar = (i, rect) => EditarNombre(i, rect);
+        ui.AlGuardarCopia = () =>
+        {
+            using (var dlg = new SaveFileDialog { Filter = "Copia de Batería DualSense (*.bdcopia)|*.bdcopia", FileName = "BateriaDualSense copia " + DateTime.Now.ToString("yyyy-MM-dd") + ".bdcopia" })
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    try { Copia.Guardar(dlg.FileName); ui.EstadoCopia = "Copia guardada: " + System.IO.Path.GetFileName(dlg.FileName); }
+                    catch { ui.EstadoCopia = "No se pudo guardar la copia."; }
+                }
+            Invalidate();
+        };
+        ui.AlRestaurarCopia = () =>
+        {
+            using (var dlg = new OpenFileDialog { Filter = "Copia de Batería DualSense (*.bdcopia)|*.bdcopia" })
+                if (dlg.ShowDialog(this) == DialogResult.OK)
+                {
+                    bool ok = false;
+                    try { ok = Copia.Restaurar(dlg.FileName); } catch { }
+                    ui.EstadoCopia = ok ? "Copia restaurada correctamente." : "No se pudo restaurar: el archivo no es una copia válida.";
+                    if (ok)
+                    {
+                        ui.Inicio = AppBandeja.InicioActivado(); ui.Aviso = AppBandeja.AvisoActivado(); ui.Completo = AppBandeja.CompletoActivado();
+                        ui.Prolongado = AppBandeja.ProlongadoActivado(); ui.Animacion = AppBandeja.LeerAnimacion(); ui.Tema = AppBandeja.LeerTema();
+                        ui.Atajo = AppBandeja.AtajoActivado();
+                        AplicarTema(); app.ReaplicarTodas(); app.RevisarModoMicrofono(); app.Actualizar();
+                    }
+                }
+            Invalidate();
+        };
+        ui.Animacion = AppBandeja.LeerAnimacion();
+        ui.AlElegirAnimacion = i => { AppBandeja.GuardarAnimacion(i); ui.Animacion = i; app.RefrescarIcono(); RevisarAnimacion(); Invalidate(); };
+        animador.Interval = 33; // ~30 cuadros por segundo, solo mientras se ve la animación
+        animador.Tick += (s, e) =>
+        {
+            if (!(ui.HayAnimacion() || ui.Categoria == Cat.Prueba || ui.Categoria == Cat.Botones || ui.Categoria == Cat.Alcance) || WindowState == FormWindowState.Minimized) { animador.Stop(); Invalidate(); return; }
+            if (ui.Categoria == Cat.Botones || ui.Categoria == Cat.Alcance) { if (++cuadrosBotones % 15 == 0) Invalidate(); return; }   // se refresca 2 veces por segundo
+            ui.Tiempo = (float)reloj.Elapsed.TotalSeconds;
+            float k = Escala;
+            foreach (var z in ui.ZonasAnimadas)
+                Invalidate(new Rectangle((int)(z.X * k), (int)(z.Y * k), (int)(z.Width * k) + 2, (int)(z.Height * k) + 2));
+        };
+        ui.AlAbrirBT = () => Emparejar.AbrirBluetoothDeWindows();
+        var hiloUI = TaskScheduler.FromCurrentSynchronizationContext();
+        ui.AlBuscar = () =>
+        {
+            if (ui.Buscando) return;
+            ui.Buscando = true; ui.BuscoUnaVez = true; ui.Encontrados = new List<Encontrado>();
+            Invalidate();
+            Task.Factory.StartNew(() => Emparejar.Buscar()).ContinueWith(t =>
+            {
+                ui.Buscando = false;
+                ui.Encontrados = t.IsFaulted ? new List<Encontrado>() : t.Result;
+                if (!IsDisposed) { AjustarAlto(); Invalidate(); }
+            }, hiloUI);
+        };
+        ui.AlConectar = enc =>
+        {
+            enc.Estado = 1; enc.Detalle = "Si Windows pide confirmar, aceptá";
+            Invalidate();
+            IntPtr hw = Handle;
+            Task.Factory.StartNew(() => { try { return Emparejar.Conectar(enc, hw); } catch { return false; } }).ContinueWith(t =>
+            {
+                bool ok = !t.IsFaulted && t.Result;
+                enc.Estado = ok ? 2 : 3;
+                enc.Detalle = ok ? "Conectado correctamente" : "No se pudo conectar. Probá de nuevo";
+                if (!IsDisposed) Invalidate();
+                app.Actualizar();
+            }, hiloUI);
+        };
+        ui.AlCambiarAviso = () => { app.CambiarAviso(); ui.Aviso = AppBandeja.AvisoActivado(); Invalidate(); };
+    }
+
+    float esc;
+    float Escala { get { if (esc <= 0) using (var g = CreateGraphics()) esc = g.DpiX / 96f; return esc; } }
+    Size Escalar(Size s) { float e = Escala; return new Size((int)(s.Width * e), (int)(s.Height * e)); }
+
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        BarraTitulo();
+    }
+
+    // Centrar en la pantalla donde está el mouse (la que estás usando)
+    public void Centrar()
+    {
+        var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+        Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + Math.Max(0, (area.Height - Height) / 2));
+    }
+
+    readonly System.Windows.Forms.Timer animador = new System.Windows.Forms.Timer();
+    readonly DualSense.EnVivo vivo = new DualSense.EnVivo();
+    int cuadrosBotones;
+    bool resaltadoPendiente;
+    readonly System.Diagnostics.Stopwatch reloj = System.Diagnostics.Stopwatch.StartNew();
+
+    void RevisarAnimacion()
+    {
+        bool necesita = ui.HayAnimacion() || ui.Categoria == Cat.Prueba || ui.Categoria == Cat.Botones || ui.Categoria == Cat.Alcance;
+        if (necesita && WindowState != FormWindowState.Minimized) { if (!animador.Enabled) animador.Start(); }
+        else animador.Stop();
+    }
+
+    // ---- Buscador de Configuración: recuadro real para escribir, sobre la caja dibujada ----
+    TextBox buscador;
+    Font fuenteCajas, fuenteError;
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr SendMessage(IntPtr h, int msg, IntPtr w, string l);
+    void UbicarBuscador()
+    {
+        bool ver = ui.Categoria == Cat.Config && ui.CajaBusqueda.Width > 0;
+        if (!ver) { if (buscador != null && buscador.Visible) buscador.Visible = false; return; }
+        float k = Escala;
+        if (buscador == null)
+        {
+            buscador = new TextBox { BorderStyle = BorderStyle.None, MaxLength = 40 };
+            buscador.TextChanged += (s, e) =>
+            {
+                ui.Busqueda = buscador.Text.Trim();
+                // Solo crece: así la ventana no da saltos mientras escribís
+                AjustarAlto(); Invalidate();
+            };
+            buscador.KeyDown += (s, e) => { if (e.KeyCode == Keys.Escape) { buscador.Text = ""; e.SuppressKeyPress = true; } };
+            Controls.Add(buscador);
+            ui.AlLimpiarBusqueda = () => { buscador.Text = ""; ActiveControl = null; };
+        }
+        if (fuenteCajas == null) fuenteCajas = new Font("Segoe UI", 13.5f * k, FontStyle.Regular, GraphicsUnit.Pixel);   // una sola vez
+        if (buscador.Font != fuenteCajas) buscador.Font = fuenteCajas;
+        var fondoCaja = Interfaz.Claro ? Color.White : Color.FromArgb(43, 43, 47);
+        var letraCaja = Interfaz.Claro ? Color.FromArgb(24, 24, 30) : Color.FromArgb(240, 240, 242);
+        if (buscador.BackColor != fondoCaja) buscador.BackColor = fondoCaja;
+        if (buscador.ForeColor != letraCaja) buscador.ForeColor = letraCaja;
+        var c = ui.CajaBusqueda;
+        int alto = buscador.PreferredHeight;
+        var nuevo = new Rectangle((int)((c.X + 34) * k), (int)((c.Y + c.Height / 2f) * k - alto / 2f), (int)((c.Width - 44) * k), alto);
+        if (buscador.Bounds != nuevo) buscador.Bounds = nuevo;
+        if (!buscador.Visible) { buscador.Visible = true; try { SendMessage(buscador.Handle, 0x1501, (IntPtr)1, "Buscar opción…"); } catch { } }
+    }
+
+    // Recuadro para escribir el nombre de un perfil (se dibuja con los colores de la app)
+    TextBox editor; int editorPerfil = -1;
+    void EditarNombre(int i, Rectangle r)
+    {
+        float k = Escala;
+        if (editor == null)
+        {
+            editor = new TextBox { BorderStyle = BorderStyle.None, MaxLength = 24 };
+            editor.KeyDown += (s, e) =>
+            {
+                if (e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; CerrarEditor(true); }
+                else if (e.KeyCode == Keys.Escape) { e.SuppressKeyPress = true; CerrarEditor(false); }
+            };
+            editor.LostFocus += (s, e) => CerrarEditor(true);
+            Controls.Add(editor);
+        }
+        var l = AppBandeja.LeerPerfiles();
+        if (i < 0 || i >= l.Count) return;
+        editorPerfil = i;
+        if (fuenteCajas == null) fuenteCajas = new Font("Segoe UI", 13.5f * k, FontStyle.Regular, GraphicsUnit.Pixel);
+        if (editor.Font != fuenteCajas) editor.Font = fuenteCajas;
+        editor.BackColor = Interfaz.Claro ? Color.White : Color.FromArgb(43, 43, 47);
+        editor.ForeColor = Interfaz.Claro ? Color.FromArgb(24, 24, 30) : Color.FromArgb(240, 240, 242);
+        editor.Text = l[i].Nombre;
+        int alto = editor.PreferredHeight;
+        editor.Bounds = new Rectangle((int)((r.X + 10) * k), (int)((r.Y + r.Height / 2f) * k - alto / 2f), (int)((r.Width - 20) * k), alto);
+        editor.Visible = true;
+        editor.Focus();
+        editor.SelectAll();
+    }
+
+    void CerrarEditor(bool guardar)
+    {
+        if (editor == null || !editor.Visible) return;
+        if (guardar && editorPerfil >= 0)
+        {
+            var l = AppBandeja.LeerPerfiles();
+            string n = editor.Text.Trim();
+            if (editorPerfil < l.Count && n.Length > 0) { l[editorPerfil].Nombre = n; AppBandeja.GuardarPerfiles(l); }
+        }
+        editorPerfil = -1;
+        editor.Visible = false;
+        Invalidate();
+    }
+
+    void DetenerPrueba()
+    {
+        vivo.Detener();
+        if (ui.GatillosActivos)
+        {
+            ui.GatillosActivos = false;
+            var d = ui.DispositivoDetalle();
+            if (d != null) { string r = d.Ruta; Task.Factory.StartNew(() => { try { DualSense.Gatillos(r, false); } catch { } }); }
+        }
+    }
+
+    protected override void OnResize(EventArgs e) { base.OnResize(e); RevisarAnimacion(); }
+    // ---- Tema claro / oscuro ----
+    void AplicarTema()
+    {
+        Interfaz.AplicarTema(AppBandeja.TemaEsClaro(ui.Tema));
+        BackColor = Interfaz.Claro ? Color.FromArgb(243, 243, 246) : Color.FromArgb(28, 28, 30);
+        if (IsHandleCreated) BarraTitulo();
+        Invalidate();
+    }
+
+    void BarraTitulo()
+    {
+        try { int si = Interfaz.Claro ? 0 : 1; if (DwmSetWindowAttribute(Handle, 20, ref si, 4) != 0) DwmSetWindowAttribute(Handle, 19, ref si, 4); } catch { }
+    }
+
+    void CambioDeWindows(object s, Microsoft.Win32.UserPreferenceChangedEventArgs e)
+    {
+        if (ui.Tema == 0 && !IsDisposed) { try { BeginInvoke((Action)AplicarTema); } catch { } }
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e) { Microsoft.Win32.SystemEvents.UserPreferenceChanged -= CambioDeWindows; DetenerPrueba(); animador.Stop(); animador.Dispose(); base.OnFormClosed(e); }
+
+    public void PonerDatos(List<Dispositivo> lista)
+    {
+        ui.Datos = lista;
+        RevisarAnimacion();
+        AjustarAlto();
+        Invalidate();
+    }
+
+    void AjustarAlto()
+    {
+        // La ventana crece si hay muchos dispositivos, así entra todo sin barra de desplazamiento
+        float e = Escala;
+        int alto = Math.Max(470, ui.AltoNecesario());
+        int max = (int)(Screen.FromControl(this).WorkingArea.Height * 0.9 / e);
+        alto = Math.Min(alto, max);
+        var nuevo = new Size((int)(820 * e), (int)(alto * e));
+        if (ClientSize.Height < nuevo.Height) { ClientSize = nuevo; Centrar(); }
+    }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        // Si algo falla al dibujar, se anota y se muestra un aviso en vez de la cruz roja de Windows
+        try { Dibujar(e); }
+        catch (Exception ex)
+        {
+            Registro.Error("Dibujar " + ui.Categoria, ex);
+            try
+            {
+                e.Graphics.ResetTransform();
+                e.Graphics.Clear(Interfaz.Claro ? Color.FromArgb(243, 243, 246) : Color.FromArgb(28, 28, 30));
+                if (fuenteError == null) fuenteError = new Font("Segoe UI", 16 * Escala, FontStyle.Bold, GraphicsUnit.Pixel);
+                TextRenderer.DrawText(e.Graphics, "Hubo un problema al mostrar esta pantalla.\nVolviendo a Todos los dispositivos...", fuenteError,
+                    ClientRectangle, Interfaz.Claro ? Color.Black : Color.White, TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.WordBreak);
+            }
+            catch { }
+            if (ui.Categoria != Cat.Todos) { ui.Categoria = Cat.Todos; BeginInvoke((Action)Invalidate); }
+        }
+    }
+
+    void Dibujar(PaintEventArgs e)
+    {
+        float s = Escala;
+        e.Graphics.ScaleTransform(s, s);
+        var m = PointToClient(Cursor.Position);
+        ui.Mouse = new Point((int)(m.X / s), (int)(m.Y / s));
+        ui.Pintar(e.Graphics, (int)(ClientSize.Width / s), (int)(ClientSize.Height / s));
+        if (ui.Categoria != Cat.Config) ui.CajaBusqueda = Rectangle.Empty;
+        if (ui.Categoria == Cat.Config || (buscador != null && buscador.Visible)) BeginInvoke((Action)UbicarBuscador);
+        // Quitar el resaltado de la opción buscada después de 3 segundos
+        if (ui.Resaltar != null && DateTime.Now < ui.ResaltarHasta && !resaltadoPendiente)
+        {
+            resaltadoPendiente = true;
+            var t = new System.Windows.Forms.Timer { Interval = 3100 };
+            t.Tick += (s2, e2) => { t.Stop(); t.Dispose(); resaltadoPendiente = false; Invalidate(); };
+            t.Start();
+        }
+    }
+
+    protected override void OnMouseMove(MouseEventArgs e)
+    {
+        base.OnMouseMove(e);
+        float s = Escala;
+        var p = new Point((int)(e.X / s), (int)(e.Y / s));
+        bool sobre = ui.Zonas.Exists(z => z.Key.Contains(p));
+        Cursor = sobre ? Cursors.Hand : Cursors.Default;
+        Invalidate();
+    }
+
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); Invalidate(); }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (editor != null && editor.Visible) CerrarEditor(true);
+        if (e.Button != MouseButtons.Left) return;
+        float s = Escala;
+        var p = new Point((int)(e.X / s), (int)(e.Y / s));
+        foreach (var z in ui.Zonas.ToArray())
+            if (z.Key.Contains(p)) { if (z.Value != null) z.Value(); break; }
+    }
+}
+// ---- Aviso flotante: un cartel propio que queda encima de cualquier juego o programa ----
+class AvisoFlotante : Form
+{
+    static AvisoFlotante actual;
+
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool UpdateLayeredWindow(IntPtr h, IntPtr hdcDst, ref Point pDst, ref Size size, IntPtr hdcSrc, ref Point pSrc, int key, ref BLEND blend, int flags);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+
+    [StructLayout(LayoutKind.Sequential, Pack = 1)]
+    struct BLEND { public byte Op, Flags, Alpha, Format; }
+
+    static readonly IntPtr ENCIMA_DE_TODO = new IntPtr(-1);
+    const uint SWP_NOSIZE = 1, SWP_NOMOVE = 2, SWP_NOACTIVATE = 0x10, SWP_SHOWWINDOW = 0x40;
+
+    readonly Bitmap imagen;
+    readonly System.Windows.Forms.Timer reloj = new System.Windows.Forms.Timer { Interval = 30 };
+    int ms;
+    const int Entrada = 220, Duracion = 7000, Salida = 450;
+
+    public static void Mostrar(string titulo, string detalle, int tipo)
+    {
+        if (actual != null && !actual.IsDisposed) actual.Close();
+        SonidoAviso.Sonar(AppBandeja.LeerInt("SonidoAviso", 0));
+        actual = new AvisoFlotante(titulo, detalle, tipo);
+        actual.Arrancar();
+    }
+
+    AvisoFlotante(string titulo, string detalle, int tipo)
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        float esc;
+        using (var g = CreateGraphics()) esc = g.DpiX / 96f;
+        imagen = Dibujar(titulo, detalle, tipo, esc);
+        Size = imagen.Size;
+        reloj.Tick += (s, e) => Paso();
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } } // no te saca del juego
+    protected override CreateParams CreateParams
+    {
+        get
+        {
+            var cp = base.CreateParams;
+            // capa transparente + no roba el foco + no aparece en Alt+Tab + los clics pasan de largo
+            cp.ExStyle |= 0x80000 | 0x8000000 | 0x80 | 0x20 | 0x8;
+            return cp;
+        }
+    }
+
+    void Arrancar()
+    {
+        // Pantalla donde está el juego/programa que estás usando
+        var pantalla = Screen.FromHandle(GetForegroundWindow());
+        var b = pantalla.Bounds;
+        int margen = (int)(24 * (imagen.Width / 360f));
+        Location = new Point(b.Right - imagen.Width - margen, b.Top + margen);
+        if (!IsHandleCreated) CreateHandle();
+        Pintar(0);
+        SetWindowPos(Handle, ENCIMA_DE_TODO, Left, Top, Width, Height, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        reloj.Start();
+    }
+
+    void Paso()
+    {
+        ms += reloj.Interval;
+        int alfa;
+        if (ms < Entrada) alfa = 255 * ms / Entrada;
+        else if (ms < Entrada + Duracion) alfa = 255;
+        else if (ms < Entrada + Duracion + Salida) alfa = 255 - 255 * (ms - Entrada - Duracion) / Salida;
+        else { reloj.Stop(); Close(); return; }
+        Pintar((byte)Math.Max(0, Math.Min(255, alfa)));
+        // Reafirmar que siga arriba (algunos juegos también se ponen "encima de todo")
+        SetWindowPos(Handle, ENCIMA_DE_TODO, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
+    void Pintar(byte alfa)
+    {
+        IntPtr pantalla = GetDC(IntPtr.Zero), mem = CreateCompatibleDC(pantalla);
+        IntPtr hb = imagen.GetHbitmap(Color.FromArgb(0)), viejo = SelectObject(mem, hb);
+        try
+        {
+            var tam = imagen.Size; var origen = Point.Empty; var pos = Location;
+            var bl = new BLEND { Op = 0, Flags = 0, Alpha = alfa, Format = 1 };
+            UpdateLayeredWindow(Handle, pantalla, ref pos, ref tam, mem, ref origen, 0, ref bl, 2);
+        }
+        finally
+        {
+            SelectObject(mem, viejo); DeleteObject(hb); DeleteDC(mem); ReleaseDC(IntPtr.Zero, pantalla);
+        }
+    }
+
+    // tipo: 0 batería baja (amarillo), 1 muy baja (rojo), 2 carga completa (verde), 3 carga prolongada (azul)
+    public static Bitmap Dibujar(string titulo, string detalle, int tipo, float esc)
+    {
+        int W = (int)(360 * esc), H = (int)(84 * esc);
+        var bmp = new Bitmap(W, H, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.ScaleTransform(esc, esc);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.Clear(Color.Transparent);
+            using (var p = Dibujo.Redondeado(new RectangleF(0.5f, 0.5f, 359, 83), 12))
+            {
+                using (var b = new SolidBrush(Color.FromArgb(250, 32, 32, 35))) g.FillPath(b, p);
+                using (var pen = new Pen(Color.FromArgb(78, 78, 84), 1f)) g.DrawPath(pen, p);
+            }
+            // Ícono: pila con poca carga
+            Color acento = tipo == 1 ? Color.FromArgb(232, 64, 64) : tipo == 2 ? Color.FromArgb(46, 160, 80) : tipo == 3 ? Color.FromArgb(50, 120, 230) : Color.FromArgb(240, 170, 0);
+            using (var p = Dibujo.Redondeado(new RectangleF(16, 18, 48, 48), 10)) using (var b = new SolidBrush(acento)) g.FillPath(b, p);
+            using (var pen = new Pen(Color.White, 2.2f))
+            {
+                g.DrawRectangle(pen, 26, 34, 24, 16);
+            }
+            using (var b = new SolidBrush(Color.White))
+            {
+                g.FillRectangle(b, 51.5f, 38.5f, 3, 7);
+                g.FillRectangle(b, 29, 37, tipo >= 2 ? 19 : 6, 10); // nivel de la pila
+            }
+            // Textos
+            using (var ft = new Font("Segoe UI", 16, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var fd = new Font("Segoe UI", 13.5f, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var bt = new SolidBrush(Color.FromArgb(245, 245, 247)))
+            using (var bd = new SolidBrush(Color.FromArgb(175, 175, 182)))
+            using (var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+            {
+                g.DrawString(titulo, ft, bt, new RectangleF(80, 20, 264, 24), sf);
+                g.DrawString(detalle, fd, bd, new RectangleF(80, 45, 264, 22), sf);
+            }
+        }
+        return bmp;
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e)
+    {
+        reloj.Stop(); reloj.Dispose(); imagen.Dispose();
+        if (actual == this) actual = null;
+        base.OnFormClosed(e);
+    }
+}
+// ---- Buscar y conectar dispositivos Bluetooth desde el programa ----
+class Encontrado
+{
+    public string Nombre;
+    public int Categoria;
+    public int Estado;          // 0 listo, 1 conectando, 2 conectado, 3 error
+    public string Detalle;
+    public Emparejar.INFO Info;
+}
+
+static class Emparejar
+{
+    [StructLayout(LayoutKind.Sequential)]
+    public struct HORA { public ushort a, b, c, d, e, f, g, h; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    public struct INFO
+    {
+        public uint dwSize;
+        public ulong Direccion;
+        public uint Clase;
+        public int Conectado, Recordado, Autenticado;
+        public HORA Visto, Usado;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 248)] public string Nombre;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct BUSQUEDA
+    {
+        public uint dwSize;
+        public int Autenticados, Recordados, Desconocidos, Conectados, Escanear;
+        public byte Tiempo;
+        public IntPtr Radio;
+    }
+
+    [DllImport("bthprops.cpl", SetLastError = true)] static extern IntPtr BluetoothFindFirstDevice(ref BUSQUEDA p, ref INFO i);
+    [DllImport("bthprops.cpl", SetLastError = true)] static extern bool BluetoothFindNextDevice(IntPtr h, ref INFO i);
+    [DllImport("bthprops.cpl")] static extern bool BluetoothFindDeviceClose(IntPtr h);
+    [DllImport("bthprops.cpl")] static extern uint BluetoothAuthenticateDeviceEx(IntPtr ventana, IntPtr radio, ref INFO i, IntPtr oob, int req);
+    [DllImport("bthprops.cpl")] static extern uint BluetoothSetServiceState(IntPtr radio, ref INFO i, ref Guid servicio, uint flags);
+
+    public static bool SinBluetooth;
+
+    // Busca durante ~10 segundos aparatos en modo de emparejamiento
+    public static List<Encontrado> Buscar()
+    {
+        var lista = new List<Encontrado>();
+        SinBluetooth = false;
+        var p = new BUSQUEDA
+        {
+            dwSize = (uint)Marshal.SizeOf(typeof(BUSQUEDA)),
+            Autenticados = 0, Recordados = 0, Desconocidos = 1, Conectados = 0, Escanear = 1,
+            Tiempo = 8
+        };
+        var i = new INFO { dwSize = (uint)Marshal.SizeOf(typeof(INFO)) };
+        IntPtr h = BluetoothFindFirstDevice(ref p, ref i);
+        if (h == IntPtr.Zero)
+        {
+            int err = Marshal.GetLastWin32Error();
+            if (err != 259 /* sin resultados */) SinBluetooth = true;
+            return lista;
+        }
+        try
+        {
+            do
+            {
+                if (i.Autenticado == 0)
+                {
+                    string n = string.IsNullOrEmpty(i.Nombre) ? "Dispositivo sin nombre" : i.Nombre;
+                    lista.Add(new Encontrado { Nombre = n, Categoria = Bluetooth.Categoria(n, (int)i.Clase), Info = i, Detalle = "Listo para conectar" });
+                }
+                i = new INFO { dwSize = (uint)Marshal.SizeOf(typeof(INFO)) };
+            } while (BluetoothFindNextDevice(h, ref i));
+        }
+        finally { BluetoothFindDeviceClose(h); }
+        return lista;
+    }
+
+    static readonly Guid HID = new Guid("00001124-0000-1000-8000-00805F9B34FB");
+    static readonly Guid[] AUDIO =
+    {
+        new Guid("0000110B-0000-1000-8000-00805F9B34FB"), // música
+        new Guid("0000110E-0000-1000-8000-00805F9B34FB"), // controles de reproducción
+        new Guid("0000111E-0000-1000-8000-00805F9B34FB"), // micrófono (manos libres)
+        new Guid("00001108-0000-1000-8000-00805F9B34FB")
+    };
+
+    // Devuelve true si quedó conectado
+    public static bool Conectar(Encontrado e, IntPtr ventana)
+    {
+        var info = e.Info;
+        uint r = BluetoothAuthenticateDeviceEx(ventana, IntPtr.Zero, ref info, IntPtr.Zero, 0);
+        if (r != 0) return false;
+        try
+        {
+            if (e.Categoria == Cat.Auriculares)
+                foreach (var g in AUDIO) { var gg = g; BluetoothSetServiceState(IntPtr.Zero, ref info, ref gg, 1); }
+            else { var gg = HID; BluetoothSetServiceState(IntPtr.Zero, ref info, ref gg, 1); }
+        }
+        catch { }
+        return true;
+    }
+
+    public static void AbrirBluetoothDeWindows()
+    {
+        try { System.Diagnostics.Process.Start("ms-settings:bluetooth"); }
+        catch { try { System.Diagnostics.Process.Start("control.exe", "bthprops.cpl"); } catch { } }
+    }
+}
+// ---- Imagen del control: la foto del usuario (dualsense.png al lado del programa) o un dibujo propio ----
+static class ImagenControl
+{
+    static Image cache;
+    static bool buscada;
+    public static bool EsFoto;
+
+    public static Image Obtener()
+    {
+        if (buscada) return cache;
+        buscada = true;
+        try
+        {
+            string ruta = Path.Combine(Juegos.CarpetaIconos, "dualsense.png");
+            if (!File.Exists(ruta)) ruta = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "dualsense.png");
+            if (File.Exists(ruta))
+                using (var ms = new MemoryStream(File.ReadAllBytes(ruta))) // se copia para no bloquear el archivo
+                using (var img = Image.FromStream(ms)) { cache = new Bitmap(img); EsFoto = true; return cache; }
+        }
+        catch { }
+        cache = Dibujar(128);
+        return cache;
+    }
+
+    // Control de juego dibujado a mano (original, sin logos)
+    public static Bitmap Dibujar(int tam)
+    {
+        var bmp = new Bitmap(tam, tam);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.Clear(Color.Transparent);
+            float k = tam / 128f;
+            g.ScaleTransform(k, k);
+            var cuerpo = new[]
+            {
+                new PointF(30, 38), new PointF(48, 33), new PointF(64, 34), new PointF(80, 33), new PointF(98, 38),
+                new PointF(110, 47), new PointF(119, 70), new PointF(118, 92), new PointF(106, 99), new PointF(95, 89),
+                new PointF(84, 78), new PointF(64, 76), new PointF(44, 78), new PointF(33, 89), new PointF(22, 99),
+                new PointF(10, 92), new PointF(9, 70), new PointF(18, 47)
+            };
+            using (var p = new GraphicsPath())
+            {
+                p.AddClosedCurve(cuerpo, 0.45f);
+                // sombra
+                using (var m = new Matrix()) { var s = (GraphicsPath)p.Clone(); m.Translate(0, 3); s.Transform(m); using (var b = new SolidBrush(Color.FromArgb(90, 0, 0, 0))) g.FillPath(b, s); s.Dispose(); }
+                using (var lg = new LinearGradientBrush(new RectangleF(0, 30, 128, 72), Color.FromArgb(250, 251, 253), Color.FromArgb(206, 210, 220), 90f))
+                    g.FillPath(lg, p);
+                using (var pen = new Pen(Color.FromArgb(160, 166, 178), 1.2f)) g.DrawPath(pen, p);
+            }
+            // centro oscuro
+            using (var p = Dibujo.Redondeado(new RectangleF(40, 50, 48, 24), 9)) using (var b = new SolidBrush(Color.FromArgb(38, 40, 47))) g.FillPath(b, p);
+            // panel táctil
+            using (var p = Dibujo.Redondeado(new RectangleF(45, 34, 38, 21), 5))
+            {
+                using (var b = new SolidBrush(Color.FromArgb(232, 234, 240))) g.FillPath(b, p);
+                using (var pen = new Pen(Color.FromArgb(170, 176, 188), 1f)) g.DrawPath(pen, p);
+            }
+            // luces azules
+            using (var pen = new Pen(Color.FromArgb(80, 150, 255), 2.2f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+            {
+                g.DrawLine(pen, 42.5f, 38, 42.5f, 53);
+                g.DrawLine(pen, 85.5f, 38, 85.5f, 53);
+            }
+            Color oscuro = Color.FromArgb(62, 66, 76);
+            // cruceta
+            using (var b = new SolidBrush(oscuro))
+            {
+                using (var p = Dibujo.Redondeado(new RectangleF(21, 53, 18, 6.5f), 2)) g.FillPath(b, p);
+                using (var p = Dibujo.Redondeado(new RectangleF(26.75f, 47.25f, 6.5f, 18), 2)) g.FillPath(b, p);
+                // botones de acción
+                foreach (var o in new[] { new PointF(0, -7.5f), new PointF(7.5f, 0), new PointF(0, 7.5f), new PointF(-7.5f, 0) })
+                    g.FillEllipse(b, 99 + o.X - 3.6f, 56 + o.Y - 3.6f, 7.2f, 7.2f);
+                g.FillEllipse(b, 61.5f, 64, 5, 5);
+            }
+            // palancas
+            foreach (var c in new[] { new PointF(51, 71), new PointF(77, 71) })
+            {
+                using (var b = new SolidBrush(Color.FromArgb(24, 25, 30))) g.FillEllipse(b, c.X - 8, c.Y - 8, 16, 16);
+                using (var b = new SolidBrush(Color.FromArgb(70, 74, 84))) g.FillEllipse(b, c.X - 5, c.Y - 5, 10, 10);
+            }
+        }
+        return bmp;
+    }
+}
+// ---- Tipo de puerto USB donde está enchufado el control (2.0 o 3.0) ----
+static class PuertoUSB
+{
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Locate_DevNodeW(out int inst, string id, int flags);
+    [DllImport("cfgmgr32.dll")] static extern int CM_Get_Parent(out int padre, int inst, int flags);
+    [DllImport("cfgmgr32.dll", CharSet = CharSet.Unicode)] static extern int CM_Get_Device_IDW(int inst, StringBuilder sb, int len, int flags);
+    [DllImport("cfgmgr32.dll")] static extern int CM_Get_DevNode_PropertyW(int inst, ref DEVPROPKEY k, out uint tipo, byte[] buf, ref int size, int flags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct DEVPROPKEY { public Guid fmtid; public uint pid; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct SP_DEVICE_INTERFACE_DATA { public int cbSize; public Guid Clase; public int Flags; public IntPtr Reservado; }
+    [StructLayout(LayoutKind.Sequential)]
+    struct INFO_V2 { public uint Puerto; public uint Largo; public uint Protocolos; public uint Banderas; }
+
+    [DllImport("setupapi.dll", CharSet = CharSet.Unicode, EntryPoint = "SetupDiGetClassDevsW")]
+    static extern IntPtr SetupDiGetClassDevs(ref Guid g, string enumerador, IntPtr w, int flags);
+    [DllImport("setupapi.dll")] static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr di, ref Guid g, int idx, ref SP_DEVICE_INTERFACE_DATA d);
+    [DllImport("setupapi.dll", EntryPoint = "SetupDiGetDeviceInterfaceDetailW")]
+    static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref SP_DEVICE_INTERFACE_DATA d, IntPtr det, int size, out int req, IntPtr di);
+    [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFile(string n, uint acc, uint share, IntPtr sa, uint disp, uint flags, IntPtr t);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle h, uint code, ref INFO_V2 inB, int inLen, ref INFO_V2 outB, int outLen, out int ret, IntPtr ov);
+
+    static readonly Dictionary<string, string> cache = new Dictionary<string, string>();
+
+    // Devuelve "USB 3.0", "USB 2.0" o "Cable USB" si no se pudo averiguar
+    public static string Detectar(string rutaHid)
+    {
+        string r;
+        lock (cache) if (cache.TryGetValue(rutaHid, out r)) return r;
+        r = "Cable USB";
+        try { r = Averiguar(rutaHid) ?? r; } catch { }
+        lock (cache) cache[rutaHid] = r;
+        return r;
+    }
+
+    static string Averiguar(string ruta)
+    {
+        // \\?\hid#vid_054c&pid_0ce6&mi_03#7&abc&0&0000#{guid}  ->  HID\VID_054C&PID_0CE6&MI_03\7&ABC&0&0000
+        string s = ruta;
+        if (s.StartsWith(@"\\?\")) s = s.Substring(4);
+        int llave = s.LastIndexOf("#{");
+        if (llave > 0) s = s.Substring(0, llave);
+        string id = s.Replace('#', '\\');
+        int inst;
+        if (CM_Locate_DevNodeW(out inst, id, 0) != 0) return null;
+
+        // Subir hasta el dispositivo USB del control
+        var sb = new StringBuilder(400);
+        int usb = 0;
+        for (int i = 0; i < 6; i++)
+        {
+            int padre;
+            if (CM_Get_Parent(out padre, inst, 0) != 0) return null;
+            inst = padre;
+            sb.Length = 0;
+            if (CM_Get_Device_IDW(inst, sb, sb.Capacity, 0) != 0) return null;
+            string pid = sb.ToString().ToUpperInvariant();
+            if (pid.StartsWith(@"USB\VID_054C") && !pid.Contains("&MI_")) { usb = inst; break; }
+        }
+        if (usb == 0) return null;
+
+        // Número de puerto
+        var kDir = new DEVPROPKEY { fmtid = new Guid("a45c254e-df1c-4efd-8020-67d146a850e0"), pid = 30 };
+        var buf = new byte[16]; int tam = buf.Length; uint tipo;
+        if (CM_Get_DevNode_PropertyW(usb, ref kDir, out tipo, buf, ref tam, 0) != 0) return null;
+        uint puerto = BitConverter.ToUInt32(buf, 0);
+
+        // Concentrador (hub) al que está enchufado
+        int hub;
+        if (CM_Get_Parent(out hub, usb, 0) != 0) return null;
+        sb.Length = 0;
+        if (CM_Get_Device_IDW(hub, sb, sb.Capacity, 0) != 0) return null;
+        string idHub = sb.ToString();
+
+        var gHub = new Guid("f18a0e88-c30c-11d0-8815-00a0c906bed8");
+        IntPtr set = SetupDiGetClassDevs(ref gHub, idHub, IntPtr.Zero, 0x2 | 0x10);
+        if (set == IntPtr.Zero || set == new IntPtr(-1)) return null;
+        string rutaHub = null;
+        try
+        {
+            var d = new SP_DEVICE_INTERFACE_DATA(); d.cbSize = Marshal.SizeOf(d);
+            if (!SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref gHub, 0, ref d)) return null;
+            int req;
+            SetupDiGetDeviceInterfaceDetail(set, ref d, IntPtr.Zero, 0, out req, IntPtr.Zero);
+            IntPtr det = Marshal.AllocHGlobal(req);
+            try
+            {
+                Marshal.WriteInt32(det, IntPtr.Size == 8 ? 8 : 6);
+                if (SetupDiGetDeviceInterfaceDetail(set, ref d, det, req, out req, IntPtr.Zero))
+                    rutaHub = Marshal.PtrToStringUni(new IntPtr(det.ToInt64() + 4));
+            }
+            finally { Marshal.FreeHGlobal(det); }
+        }
+        finally { SetupDiDestroyDeviceInfoList(set); }
+        if (rutaHub == null) return null;
+
+        using (var h = CreateFile(rutaHub, 0x40000000, 0x2, IntPtr.Zero, 3, 0, IntPtr.Zero))
+        {
+            if (h.IsInvalid) return null;
+            var info = new INFO_V2 { Puerto = puerto, Largo = 16, Protocolos = 0x4 };
+            int ret;
+            if (!DeviceIoControl(h, 0x22045C, ref info, 16, ref info, 16, out ret, IntPtr.Zero)) return null;
+            if ((info.Protocolos & 0x4) != 0) return "USB 3.0";
+            if ((info.Protocolos & 0x2) != 0) return "USB 2.0";
+            if ((info.Protocolos & 0x1) != 0) return "USB 1.1";
+        }
+        return null;
+    }
+}
+
+// ---- Escucha a Windows: cada vez que se conecta o desconecta algo, avisa al instante ----
+class EscuchaDispositivos : NativeWindow
+{
+    [DllImport("user32.dll")] static extern bool RegisterHotKey(IntPtr h, int id, uint mod, uint vk);
+    [DllImport("user32.dll")] static extern bool UnregisterHotKey(IntPtr h, int id);
+    public event Action Cambio, Atajo;
+    bool atajoActivo;
+    public EscuchaDispositivos() { CreateHandle(new CreateParams { Caption = "BateriaDualSense_Escucha" }); }
+
+    // Ctrl + Alt + B
+    public bool ActivarAtajo(bool si)
+    {
+        if (si && !atajoActivo) atajoActivo = RegisterHotKey(Handle, 1, 0x0002 | 0x0001 | 0x4000, 0x42);
+        else if (!si && atajoActivo) { UnregisterHotKey(Handle, 1); atajoActivo = false; }
+        return atajoActivo;
+    }
+
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == 0x0219 /* WM_DEVICECHANGE */ && Cambio != null) Cambio();
+        if (m.Msg == 0x0312 /* WM_HOTKEY */ && Atajo != null) Atajo();
+        base.WndProc(ref m);
+    }
+}
+// ---- Historial de batería y cálculo de cuánto dura ----
+class Muestra { public DateTime T; public int P; public int E; } // E: 0 descargando, 1 cargando, 2 lleno, 3 desconectado
+
+static class Historial
+{
+    static readonly Dictionary<string, List<Muestra>> datos = new Dictionary<string, List<Muestra>>();
+    static string Carpeta { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaDualSense"); } }
+    static string Archivo(string clave)
+    {
+        var limpio = new StringBuilder();
+        foreach (char ch in clave) if (char.IsLetterOrDigit(ch)) limpio.Append(ch);
+        string n = limpio.ToString(); if (n.Length > 40) n = n.Substring(n.Length - 40);
+        return Path.Combine(Carpeta, "historial_" + n + ".txt");
+    }
+
+    public static void Olvidar() { lock (datos) datos.Clear(); }   // vuelve a leer los archivos (tras restaurar una copia)
+
+    public static List<Muestra> De(string clave)
+    {
+        lock (datos)
+        {
+            List<Muestra> l;
+            if (datos.TryGetValue(clave, out l)) return l;
+            l = new List<Muestra>();
+            try
+            {
+                string a = Archivo(clave);
+                if (File.Exists(a))
+                {
+                    var limite = DateTime.Now.AddDays(-30);
+                    foreach (var linea in File.ReadAllLines(a))
+                    {
+                        var p = linea.Split(';');
+                        if (p.Length != 3) continue;
+                        long t; int pc, e;
+                        if (!long.TryParse(p[0], out t) || !int.TryParse(p[1], out pc) || !int.TryParse(p[2], out e)) continue;
+                        var m = new Muestra { T = new DateTime(t), P = pc, E = e };
+                        if (m.T >= limite && m.T <= DateTime.Now.AddMinutes(5)) l.Add(m);
+                    }
+                    // Al abrir el programa: cortar la última sesión donde terminó (no contar el tiempo que estuvo cerrado)
+                    if (l.Count > 0 && l[l.Count - 1].E != 3) l.Add(new Muestra { T = l[l.Count - 1].T, P = l[l.Count - 1].P, E = 3 });
+                    Reescribir(clave, l); // también borra lo de más de 30 días
+                }
+            }
+            catch { }
+            datos[clave] = l;
+            return l;
+        }
+    }
+
+    // Se llama en cada lectura: solo guarda cuando algo cambió (ocupa muy poco)
+    public static void Registrar(string clave, int porcentaje, int estado)
+    {
+        var l = De(clave);
+        lock (datos)
+        {
+            var ult = l.Count > 0 ? l[l.Count - 1] : null;
+            if (ult != null && ult.P == porcentaje && ult.E == estado) return;
+            if (ult != null && ult.E == 3 && estado == 3) return;
+            var m = new Muestra { T = DateTime.Now, P = porcentaje, E = estado };
+            l.Add(m);
+            try
+            {
+                Directory.CreateDirectory(Carpeta);
+                File.AppendAllText(Archivo(clave), m.T.Ticks + ";" + m.P + ";" + m.E + Environment.NewLine);
+            }
+            catch { }
+        }
+    }
+
+    static void Reescribir(string clave, List<Muestra> l)
+    {
+        try
+        {
+            Directory.CreateDirectory(Carpeta);
+            var sb = new StringBuilder();
+            foreach (var m in l) sb.Append(m.T.Ticks).Append(';').Append(m.P).Append(';').Append(m.E).AppendLine();
+            File.WriteAllText(Archivo(clave), sb.ToString());
+        }
+        catch { }
+    }
+
+    // ---- Estimaciones ----
+    public const double DescargaTipica = 20;  // %/hora (una carga completa ≈ 5 h)
+    public const double CargaTipica = 33;     // %/hora (≈ 3 h de 0 a 100)
+
+    // Velocidad media en %/hora. propio = true si sale del uso real de este control
+    public static double Velocidad(string clave, bool carga, out bool propio, out int sesiones)
+    {
+        var l = De(clave);
+        double puntos = 0, horas = 0; sesiones = 0;
+        lock (datos)
+        {
+            int i = 0;
+            while (i < l.Count)
+            {
+                if (l[i].E != (carga ? 1 : 0)) { i++; continue; }
+                int j = i;
+                while (j + 1 < l.Count && l[j + 1].E == l[i].E) j++;
+                var ini = l[i];
+                var fin = l[j];
+                // Si la carga terminó en "lleno", contar hasta ese momento como 100%
+                if (carga && j + 1 < l.Count && l[j + 1].E == 2) fin = new Muestra { T = l[j + 1].T, P = 100 };
+                double cambio = carga ? fin.P - ini.P : ini.P - fin.P;
+                double h = (fin.T - ini.T).TotalHours;
+                if (cambio >= 20 && h >= 0.25) { puntos += cambio; horas += h; sesiones++; }
+                i = j + 1;
+            }
+        }
+        propio = sesiones > 0 && horas > 0;
+        if (!propio) return carga ? CargaTipica : DescargaTipica;
+        double v = puntos / horas;
+        return Math.Max(3, Math.Min(150, v));
+    }
+
+    // Salud: compara cuánto dura una carga ahora con lo que duraba al empezar a medir
+    public static int Salud(string clave, out string estado, out string desde)
+    {
+        bool propio; int ses;
+        double v = Velocidad(clave, false, out propio, out ses);
+        estado = "Midiendo"; desde = "Hacen falta 2 sesiones de uso";
+        if (!propio || ses < 2) return -1;
+        double dur = 100 / v;
+        string a = Path.Combine(Carpeta, "referencia_" + Path.GetFileNameWithoutExtension(Archivo(clave)).Replace("historial_", "") + ".txt");
+        double refHoras; DateTime refFecha;
+        try
+        {
+            var p = File.Exists(a) ? File.ReadAllText(a).Split(';') : null;
+            if (p == null || p.Length != 2 || !double.TryParse(p[0], System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out refHoras))
+            {
+                refHoras = dur; refFecha = DateTime.Now;
+                Directory.CreateDirectory(Carpeta);
+                File.WriteAllText(a, dur.ToString(System.Globalization.CultureInfo.InvariantCulture) + ";" + refFecha.Ticks);
+            }
+            else refFecha = new DateTime(long.Parse(p[1]));
+        }
+        catch { return -1; }
+        int salud = (int)Math.Round(Math.Min(100, dur / refHoras * 100));
+        estado = salud >= 90 ? "Muy buena" : salud >= 75 ? "Buena" : salud >= 60 ? "Desgastada" : "Muy desgastada";
+        desde = "Desde el " + refFecha.ToString("dd/MM/yyyy");
+        return salud;
+    }
+
+    public static string Duracion(double horas)
+    {
+        if (horas < 0) horas = 0;
+        int min = (int)Math.Round(horas * 60 / 10.0) * 10;
+        if (min < 10) return "menos de 10 min";
+        if (min < 60) return min + " min";
+        int h = min / 60, m = min % 60;
+        return m == 0 ? h + " h" : h + " h " + m + " min";
+    }
+
+    // Texto corto para la tarjeta: "Quedan ~3 h" / "Completa en ~40 min"
+    public static string Restante(string clave, int porcentaje, bool cargando, bool lleno)
+    {
+        if (lleno) return null;
+        bool propio; int s;
+        if (cargando)
+        {
+            double v = Velocidad(clave, true, out propio, out s);
+            return "Completa en ~" + Duracion((100 - porcentaje) / v);
+        }
+        double d = Velocidad(clave, false, out propio, out s);
+        return "Quedan ~" + Duracion(porcentaje / d);
+    }
+}
+// ---- Cartel fijo encima del juego (se muestra/oculta con Ctrl+Alt+B) ----
+class CartelFijo : Form
+{
+    [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int w, int hh, uint flags);
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll", SetLastError = true)]
+    static extern bool UpdateLayeredWindow(IntPtr h, IntPtr hdcDst, ref Point pDst, ref Size size, IntPtr hdcSrc, ref Point pSrc, int key, ref BLEND blend, int flags);
+    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr h);
+    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr h, IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr o);
+    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr o);
+    [StructLayout(LayoutKind.Sequential, Pack = 1)] struct BLEND { public byte Op, Flags, Alpha, Format; }
+
+    static readonly IntPtr ENCIMA = new IntPtr(-1);
+    readonly System.Windows.Forms.Timer arriba = new System.Windows.Forms.Timer { Interval = 1000 };
+    List<Dispositivo> datos = new List<Dispositivo>();
+    float esc = 1;
+
+    public CartelFijo()
+    {
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        StartPosition = FormStartPosition.Manual;
+        using (var g = CreateGraphics()) esc = g.DpiX / 96f;
+        // Reafirmar cada segundo que siga encima (algunos juegos se ponen arriba)
+        arriba.Tick += (s, e) => { if (IsHandleCreated) SetWindowPos(Handle, ENCIMA, 0, 0, 0, 0, 0x1 | 0x2 | 0x10); };
+    }
+
+    protected override bool ShowWithoutActivation { get { return true; } }
+    protected override CreateParams CreateParams
+    {
+        get { var cp = base.CreateParams; cp.ExStyle |= 0x80000 | 0x8000000 | 0x80 | 0x20 | 0x8; return cp; }
+    }
+
+    public void Mostrar(List<Dispositivo> lista)
+    {
+        datos = lista;
+        if (!IsHandleCreated) CreateHandle();
+        Pintar();
+        SetWindowPos(Handle, ENCIMA, Left, Top, Width, Height, 0x10 | 0x40);
+        arriba.Start();
+    }
+
+    public void Actualizar(List<Dispositivo> lista) { datos = lista; if (IsHandleCreated && arriba.Enabled) Pintar(); }
+
+    public void Ocultar() { arriba.Stop(); if (IsHandleCreated) SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x80); }
+
+    public bool Visible2 { get { return arriba.Enabled; } }
+
+    void Pintar()
+    {
+        var controles = datos.FindAll(d => d.EsDualSense);
+        using (var bmp = Dibujar(controles, esc))
+        {
+            var pant = Screen.FromHandle(GetForegroundWindow()).Bounds;
+            int m = (int)(16 * esc);
+            Location = new Point(pant.Right - bmp.Width - m, pant.Top + m);
+            Size = bmp.Size;
+            IntPtr sdc = GetDC(IntPtr.Zero), mem = CreateCompatibleDC(sdc);
+            IntPtr hb = bmp.GetHbitmap(Color.FromArgb(0)), viejo = SelectObject(mem, hb);
+            try
+            {
+                var tam = bmp.Size; var org = Point.Empty; var pos = Location;
+                var bl = new BLEND { Alpha = 255, Format = 1 };
+                UpdateLayeredWindow(Handle, sdc, ref pos, ref tam, mem, ref org, 0, ref bl, 2);
+            }
+            finally { SelectObject(mem, viejo); DeleteObject(hb); DeleteDC(mem); ReleaseDC(IntPtr.Zero, sdc); }
+        }
+    }
+
+    public static Bitmap Dibujar(List<Dispositivo> controles, float esc)
+    {
+        int filas = Math.Max(1, controles.Count);
+        int W = (int)(230 * esc), H = (int)((14 + filas * 40) * esc);
+        var bmp = new Bitmap(W, H, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        using (var g = Graphics.FromImage(bmp))
+        {
+            g.ScaleTransform(esc, esc);
+            g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+            g.Clear(Color.Transparent);
+            using (var p = Dibujo.Redondeado(new RectangleF(0.5f, 0.5f, 229, 13 + filas * 40), 10))
+            {
+                using (var b = new SolidBrush(Color.FromArgb(225, 22, 22, 26))) g.FillPath(b, p);
+                using (var pen = new Pen(Color.FromArgb(90, 255, 255, 255))) g.DrawPath(pen, p);
+            }
+            using (var fn = new Font("Segoe UI", 13, FontStyle.Bold, GraphicsUnit.Pixel))
+            using (var fp = new Font("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel))
+            {
+                if (controles.Count == 0)
+                {
+                    using (var b = new SolidBrush(Color.FromArgb(200, 200, 206))) g.DrawString("DualSense no conectado", fn, b, 14, 18);
+                    return bmp;
+                }
+                int y = 7;
+                foreach (var d in controles)
+                {
+                    bool baja = !d.Cargando && !d.Lleno && d.Porcentaje < 20;
+                    Color col = baja ? Color.FromArgb(240, 82, 82) : (d.Cargando || d.Lleno) ? Color.FromArgb(63, 200, 90) : Color.FromArgb(90, 150, 250);
+                    // pila
+                    var pila = new RectangleF(14, y + 11, 30, 16);
+                    using (var pen = new Pen(Color.FromArgb(230, 230, 235), 2)) g.DrawRectangle(pen, pila.X, pila.Y, pila.Width, pila.Height);
+                    using (var b = new SolidBrush(Color.FromArgb(230, 230, 235))) g.FillRectangle(b, pila.Right + 1, pila.Y + 4, 3, 8);
+                    using (var b = new SolidBrush(col)) g.FillRectangle(b, pila.X + 3, pila.Y + 3, (pila.Width - 6) * Math.Max(0.08f, d.Porcentaje / 100f), pila.Height - 6);
+                    using (var b = new SolidBrush(Color.White)) g.DrawString(d.Nombre, fn, b, 54, y + 10);
+                    string t = d.Porcentaje + "%" + (d.Cargando && !d.Lleno ? " ⚡" : "");
+                    using (var sf = new StringFormat { Alignment = StringAlignment.Far })
+                    using (var b = new SolidBrush(baja ? col : Color.White)) g.DrawString(t, fp, b, new RectangleF(120, y + 8, 98, 24), sf);
+                    y += 40;
+                }
+            }
+        }
+        return bmp;
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e) { arriba.Stop(); arriba.Dispose(); base.OnFormClosed(e); }
+}
+// ---- Micrófono de la PC: silenciar / activar el micrófono predeterminado ----
+static class Microfono
+{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class Enumerador { }
+
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int flujo, int estado, out IntPtr lista);
+        [PreserveSig] int GetDefaultAudioEndpoint(int flujo, int rol, out IMMDevice disp);
+    }
+
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice
+    {
+        [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o);
+    }
+
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolume
+    {
+        [PreserveSig] int RegisterControlChangeNotify(IntPtr p);
+        [PreserveSig] int UnregisterControlChangeNotify(IntPtr p);
+        [PreserveSig] int GetChannelCount(out uint c);
+        [PreserveSig] int SetMasterVolumeLevel(float l, ref Guid g);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float l, ref Guid g);
+        [PreserveSig] int GetMasterVolumeLevel(out float l);
+        [PreserveSig] int GetMasterVolumeLevelScalar(out float l);
+        [PreserveSig] int SetChannelVolumeLevel(uint c, float l, ref Guid g);
+        [PreserveSig] int SetChannelVolumeLevelScalar(uint c, float l, ref Guid g);
+        [PreserveSig] int GetChannelVolumeLevel(uint c, out float l);
+        [PreserveSig] int GetChannelVolumeLevelScalar(uint c, out float l);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool m, ref Guid g);
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool m);
+    }
+
+    static IAudioEndpointVolume Volumen(int rol)
+    {
+        var en = (IMMDeviceEnumerator)new Enumerador();
+        IMMDevice d;
+        if (en.GetDefaultAudioEndpoint(1 /* grabación */, rol, out d) != 0 || d == null) return null;
+        var iid = typeof(IAudioEndpointVolume).GUID;
+        object o;
+        if (d.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) return null;
+        return o as IAudioEndpointVolume;
+    }
+
+    public static bool Silenciado()
+    {
+        try { var v = Volumen(0); bool m; return v != null && v.GetMute(out m) == 0 && m; } catch { return false; }
+    }
+
+    public static bool Alternar()
+    {
+        bool nuevo = !Silenciado();
+        var g = Guid.Empty;
+        foreach (int rol in new[] { 0, 2 })   // predeterminado y de comunicaciones (Discord, etc.)
+            try { var v = Volumen(rol); if (v != null) v.SetMute(nuevo, ref g); } catch { }
+        return nuevo;
+    }
+}
+
+// ---- Horas de juego por juego ----
+class JuegoInfo
+{
+    public string Exe, Nombre, Ruta;
+    public DateTime Ultima;
+    public readonly Dictionary<int, int> Segundos = new Dictionary<int, int>(); // día (aaaammdd) -> segundos
+    public int Total { get { int t = 0; foreach (var s in Segundos.Values) t += s; return t; } }
+    public int Semana { get { int t = 0, desde = Juegos.Dia(DateTime.Today.AddDays(-6)); foreach (var kv in Segundos) if (kv.Key >= desde) t += kv.Value; return t; } }
+    public int Hoy { get { int s; return Segundos.TryGetValue(Juegos.Dia(DateTime.Today), out s) ? s : 0; } }
+}
+
+static class Juegos
+{
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr h, out int pid);
+
+    public static readonly Dictionary<string, JuegoInfo> Lista = new Dictionary<string, JuegoInfo>(StringComparer.OrdinalIgnoreCase);
+    static bool cargado, cambios;
+    static DateTime ultimoGuardado = DateTime.MinValue;
+
+    // Programas que no son juegos (no se cuentan)
+    static readonly HashSet<string> excluidos = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+    {
+        "explorer", "bateriadualsense", "claude", "chrome", "msedge", "firefox", "brave", "opera", "code", "devenv",
+        "discord", "spotify", "steam", "steamwebhelper", "epicgameslauncher", "epicwebhelper", "applicationframehost",
+        "shellexperiencehost", "searchhost", "startmenuexperiencehost", "lockapp", "textinputhost", "taskmgr", "notepad",
+        "whatsapp", "telegram", "obs64", "obs32", "ds4windows", "dsx", "systemsettings", "mmc", "cmd", "powershell", "windowsterminal"
+    };
+
+    static string Archivo { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaDualSense", "juegos.txt"); } }
+    public static int Dia(DateTime d) { return d.Year * 10000 + d.Month * 100 + d.Day; }
+
+    public static void Cargar()
+    {
+        if (cargado) return;
+        cargado = true;
+        try
+        {
+            if (!File.Exists(Archivo)) return;
+            int limite = Dia(DateTime.Today.AddDays(-400));
+            foreach (var l in File.ReadAllLines(Archivo))
+            {
+                var p = l.Split('\t');
+                if (p.Length >= 5 && p[0] == "J")
+                {
+                    long t; long.TryParse(p[4], out t);
+                    Lista[p[1]] = new JuegoInfo { Exe = p[1], Nombre = p[2], Ruta = p[3], Ultima = new DateTime(Math.Max(0, t)) };
+                }
+                else if (p.Length == 4 && p[0] == "S")
+                {
+                    JuegoInfo j; int d, s;
+                    if (Lista.TryGetValue(p[1], out j) && int.TryParse(p[2], out d) && int.TryParse(p[3], out s) && d >= limite) j.Segundos[d] = s;
+                }
+            }
+        }
+        catch { }
+    }
+
+    public static void Guardar(bool forzar)
+    {
+        if (!cambios) return;
+        if (!forzar && (DateTime.Now - ultimoGuardado).TotalSeconds < 60) return;
+        try
+        {
+            var sb = new StringBuilder();
+            foreach (var j in Lista.Values)
+            {
+                sb.Append("J\t").Append(j.Exe).Append('\t').Append(j.Nombre).Append('\t').Append(j.Ruta).Append('\t').Append(j.Ultima.Ticks).AppendLine();
+                foreach (var kv in j.Segundos) sb.Append("S\t").Append(j.Exe).Append('\t').Append(kv.Key).Append('\t').Append(kv.Value).AppendLine();
+            }
+            Directory.CreateDirectory(Path.GetDirectoryName(Archivo));
+            File.WriteAllText(Archivo, sb.ToString());
+            cambios = false; ultimoGuardado = DateTime.Now;
+        }
+        catch { }
+    }
+
+    public static void Recargar() { lock (Lista) { Lista.Clear(); cargado = false; Cargar(); } }
+
+    // Programa que está adelante en este momento
+    static int ultimoPid; static string ultimoExe, ultimoNombre, ultimaRuta;
+    public static string Adelante(out string nombre, out string ruta)
+    {
+        nombre = null; ruta = null;
+        try
+        {
+            int pid;
+            GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+            if (pid == 0) return null;
+            if (pid == ultimoPid) { nombre = ultimoNombre; ruta = ultimaRuta; return ultimoExe; }
+            using (var pr = System.Diagnostics.Process.GetProcessById(pid))
+            {
+                string exe = pr.ProcessName;
+                string r = null, n = null;
+                try
+                {
+                    r = pr.MainModule.FileName;
+                    var vi = System.Diagnostics.FileVersionInfo.GetVersionInfo(r);
+                    n = !string.IsNullOrWhiteSpace(vi.FileDescription) ? vi.FileDescription : vi.ProductName;
+                }
+                catch { }
+                if (string.IsNullOrWhiteSpace(n)) { try { n = pr.MainWindowTitle; } catch { } }
+                if (string.IsNullOrWhiteSpace(n)) n = exe;
+                ultimoPid = pid; ultimoExe = exe; ultimoNombre = n.Trim(); ultimaRuta = r;
+                nombre = ultimoNombre; ruta = r;
+                return exe;
+            }
+        }
+        catch { return null; }
+    }
+
+    public static bool EsJuegoPosible(string exe) { return exe != null && !excluidos.Contains(exe); }
+
+    public static void Sumar(string exe, string nombre, string ruta, int segundos)
+    {
+        Cargar();
+        lock (Lista)
+        {
+            JuegoInfo j;
+            if (!Lista.TryGetValue(exe, out j)) { j = new JuegoInfo { Exe = exe, Nombre = nombre, Ruta = ruta }; Lista[exe] = j; }
+            if (!string.IsNullOrEmpty(ruta)) j.Ruta = ruta;
+            int d = Dia(DateTime.Today), s;
+            j.Segundos.TryGetValue(d, out s);
+            j.Segundos[d] = s + segundos;
+            j.Ultima = DateTime.Now;
+            cambios = true;
+        }
+        Guardar(false);
+    }
+
+    public static List<JuegoInfo> Ordenados()
+    {
+        Cargar();
+        lock (Lista)
+        {
+            var l = new List<JuegoInfo>(Lista.Values);
+            l.RemoveAll(j => j.Total < 60);
+            l.Sort((a, b) => b.Semana != a.Semana ? b.Semana.CompareTo(a.Semana) : b.Total.CompareTo(a.Total));
+            return l;
+        }
+    }
+
+    // Ícono del juego (para los que no tienen imagen de Steam). Queda guardado en "Imágenes de juegos"
+    static readonly Dictionary<string, Image> iconosImg = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+    public static Image IconoDe(JuegoInfo j)
+    {
+        Image ic;
+        if (iconosImg.TryGetValue(j.Exe, out ic)) return ic;
+        ic = null;
+        string archivo = Path.Combine(CarpetaImagenes, NombreSeguro(j.Exe) + " (ícono).png");
+        try
+        {
+            if (File.Exists(archivo)) ic = CargarChica(archivo, 32, 32);
+            else if (!string.IsNullOrEmpty(j.Ruta) && File.Exists(j.Ruta))
+                using (var i = Icon.ExtractAssociatedIcon(j.Ruta))
+                {
+                    var bmp = i.ToBitmap();
+                    try { bmp.Save(archivo, System.Drawing.Imaging.ImageFormat.Png); } catch { }
+                    ic = bmp;
+                }
+        }
+        catch { }
+        iconosImg[j.Exe] = ic;
+        return ic;
+    }
+
+    // ---- Imagen del juego sacada de Steam (la misma de la biblioteca) ----
+    static readonly Dictionary<string, Image> imagenes = new Dictionary<string, Image>(StringComparer.OrdinalIgnoreCase);
+    static List<string> bibliotecas;
+
+    static List<string> BibliotecasSteam()
+    {
+        if (bibliotecas != null) return bibliotecas;
+        bibliotecas = new List<string>();
+        try
+        {
+            string steam = null;
+            using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam")) if (k != null) steam = k.GetValue("SteamPath") as string;
+            if (string.IsNullOrEmpty(steam)) return bibliotecas;
+            steam = steam.Replace('/', '\\');
+            bibliotecas.Add(steam);
+            string vdf = Path.Combine(steam, "steamapps", "libraryfolders.vdf");
+            if (File.Exists(vdf))
+                foreach (Match m in Regex.Matches(File.ReadAllText(vdf), "\"path\"\\s+\"([^\"]+)\""))
+                {
+                    string p = m.Groups[1].Value.Replace("\\\\", "\\");
+                    if (!bibliotecas.Exists(x => string.Equals(x.TrimEnd('\\'), p.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))) bibliotecas.Add(p);
+                }
+        }
+        catch { }
+        return bibliotecas;
+    }
+
+    static string SteamPath()
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Valve\Steam")) { var s = k == null ? null : k.GetValue("SteamPath") as string; return s == null ? null : s.Replace('/', '\\'); } }
+        catch { return null; }
+    }
+
+    // Carpetas propias al lado del programa (si no se puede escribir ahí, en los datos del usuario)
+    static string carpetaImagenes, carpetaIconos;
+    public static string CarpetaImagenes { get { return carpetaImagenes ?? (carpetaImagenes = CarpetaPropia("Imágenes de juegos")); } }
+    public static string CarpetaIconos { get { return carpetaIconos ?? (carpetaIconos = CarpetaPropia("Íconos")); } }
+
+    public static string CarpetaPropia(string nombre)
+    {
+        string junto = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), nombre);
+        try
+        {
+            Directory.CreateDirectory(junto);
+            string prueba = Path.Combine(junto, ".prueba");
+            File.WriteAllText(prueba, ""); File.Delete(prueba);
+            return junto;
+        }
+        catch
+        {
+            string otra = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaDualSense", nombre);
+            try { Directory.CreateDirectory(otra); } catch { }
+            return otra;
+        }
+    }
+
+    static string NombreSeguro(string exe)
+    {
+        var sb = new StringBuilder();
+        foreach (char ch in exe) if (char.IsLetterOrDigit(ch) || ch == ' ' || ch == '.' || ch == '_' || ch == '-') sb.Append(ch);
+        return sb.Length > 0 ? sb.ToString() : "juego";
+    }
+
+    static Image CargarChica(string archivo, int w, int h)
+    {
+        using (var ms = new MemoryStream(File.ReadAllBytes(archivo)))   // se copia a memoria: no bloquea el archivo
+        using (var orig = Image.FromStream(ms))
+        {
+            var chica = new Bitmap(w, h);
+            using (var g = Graphics.FromImage(chica))
+            {
+                g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                g.DrawImage(orig, 0, 0, w, h);
+            }
+            return chica;
+        }
+    }
+
+    public static Image ImagenDe(JuegoInfo j)
+    {
+        Image img;
+        if (imagenes.TryGetValue(j.Exe, out img)) return img;
+        img = null;
+        try
+        {
+            // 1) La copia guardada en "Imágenes de juegos" (o una imagen que puso el usuario con ese nombre)
+            string baseNombre = Path.Combine(CarpetaImagenes, NombreSeguro(j.Exe));
+            foreach (var ext in new[] { ".jpg", ".png", ".jpeg" })
+                if (File.Exists(baseNombre + ext) && !baseNombre.EndsWith("(ícono)")) { img = CargarChica(baseNombre + ext, 276, 129); imagenes[j.Exe] = img; return img; }
+
+            // 2) La imagen de Steam: se copia a la carpeta para no perderla si se desinstala el juego
+            string archivo = BuscarPortadaSteam(j.Ruta);
+            if (archivo != null)
+            {
+                try { File.Copy(archivo, baseNombre + ".jpg", true); } catch { }
+            }
+            if (archivo != null)
+                using (var ms = new MemoryStream(File.ReadAllBytes(archivo)))
+                using (var orig = Image.FromStream(ms))
+                {
+                    // Copia chica para gastar poca memoria
+                    var chica = new Bitmap(276, 129);
+                    using (var g = Graphics.FromImage(chica))
+                    {
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.DrawImage(orig, 0, 0, 276, 129);
+                    }
+                    img = chica;
+                }
+        }
+        catch { img = null; }
+        imagenes[j.Exe] = img;
+        return img;
+    }
+
+    static string BuscarPortadaSteam(string rutaExe)
+    {
+        if (string.IsNullOrEmpty(rutaExe)) return null;
+        foreach (var bib in BibliotecasSteam())
+        {
+            string comun = Path.Combine(bib, "steamapps", "common") + "\\";
+            if (!rutaExe.StartsWith(comun, StringComparison.OrdinalIgnoreCase)) continue;
+            string resto = rutaExe.Substring(comun.Length);
+            int barra = resto.IndexOf('\\');
+            string carpeta = barra > 0 ? resto.Substring(0, barra) : resto;
+            // ¿Qué número de juego (appid) usa esa carpeta?
+            foreach (var acf in Directory.GetFiles(Path.Combine(bib, "steamapps"), "appmanifest_*.acf"))
+            {
+                string txt = File.ReadAllText(acf);
+                var m = Regex.Match(txt, "\"installdir\"\\s+\"([^\"]+)\"");
+                if (!m.Success || !string.Equals(m.Groups[1].Value, carpeta, StringComparison.OrdinalIgnoreCase)) continue;
+                var id = Regex.Match(txt, "\"appid\"\\s+\"(\\d+)\"");
+                if (!id.Success) continue;
+                string cache = Path.Combine(SteamPath() ?? bib, "appcache", "librarycache");
+                string appid = id.Groups[1].Value;
+                string viejo = Path.Combine(cache, appid + "_header.jpg");
+                if (File.Exists(viejo)) return viejo;
+                string dir = Path.Combine(cache, appid);
+                if (Directory.Exists(dir))
+                {
+                    foreach (var f in Directory.GetFiles(dir, "header*.jpg", SearchOption.AllDirectories)) return f;
+                    foreach (var f in Directory.GetFiles(dir, "library_header*.jpg", SearchOption.AllDirectories)) return f;
+                    foreach (var f in Directory.GetFiles(dir, "library_hero*.jpg", SearchOption.AllDirectories)) return f;
+                }
+                return null;
+            }
+        }
+        return null;
+    }
+
+    public static string Horas(int segundos)
+    {
+        int min = segundos / 60;
+        if (min < 1) return "menos de 1 min";
+        if (min < 60) return min + " min";
+        int h = min / 60, m = min % 60;
+        return m == 0 ? h + " h" : h + " h " + m + " min";
+    }
+}
+
+// ---- Copia de seguridad: configuración + historial + horas de juego en un solo archivo ----
+static class Copia
+{
+    const string ClaveApp = @"Software\BateriaDualSense";
+    static string Carpeta { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaDualSense"); } }
+
+    public static void Guardar(string archivo)
+    {
+        Juegos.Guardar(true);
+        var sb = new StringBuilder();
+        sb.AppendLine("BATERIADUALSENSE-COPIA\t1");
+        using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp))
+            if (k != null)
+                foreach (var n in k.GetValueNames())
+                {
+                    var v = k.GetValue(n);
+                    if (v is int) sb.Append("R\t").Append(n).Append("\ti\t").Append((int)v).AppendLine();
+                    else if (v is string) sb.Append("R\t").Append(n).Append("\ts\t").Append(Convert.ToBase64String(Encoding.UTF8.GetBytes((string)v))).AppendLine();
+                }
+        if (Directory.Exists(Carpeta))
+            foreach (var f in Directory.GetFiles(Carpeta))
+                sb.Append("F\t").Append(Path.GetFileName(f)).Append('\t').Append(Convert.ToBase64String(File.ReadAllBytes(f))).AppendLine();
+        try
+        {
+            foreach (var f in Directory.GetFiles(Juegos.CarpetaImagenes))
+                sb.Append("G\t").Append(Path.GetFileName(f)).Append('\t').Append(Convert.ToBase64String(File.ReadAllBytes(f))).AppendLine();
+            foreach (var f in Directory.GetFiles(Juegos.CarpetaIconos))
+                sb.Append("I\t").Append(Path.GetFileName(f)).Append('\t').Append(Convert.ToBase64String(File.ReadAllBytes(f))).AppendLine();
+        }
+        catch { }
+        File.WriteAllText(archivo, sb.ToString());
+    }
+
+    // Restaura sin borrar nada que no esté en la copia
+    public static bool Restaurar(string archivo)
+    {
+        var lineas = File.ReadAllLines(archivo);
+        if (lineas.Length == 0 || !lineas[0].StartsWith("BATERIADUALSENSE-COPIA")) return false;
+        Directory.CreateDirectory(Carpeta);
+        using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp))
+            foreach (var l in lineas)
+            {
+                var p = l.Split('\t');
+                if (p.Length == 4 && p[0] == "R")
+                {
+                    if (p[2] == "i") { int v; if (int.TryParse(p[3], out v)) k.SetValue(p[1], v); }
+                    else k.SetValue(p[1], Encoding.UTF8.GetString(Convert.FromBase64String(p[3])));
+                }
+                else if (p.Length == 3 && p[0] == "G")
+                {
+                    string nombre = Path.GetFileName(p[1]);
+                    if (nombre.Length > 0) try { File.WriteAllBytes(Path.Combine(Juegos.CarpetaImagenes, nombre), Convert.FromBase64String(p[2])); } catch { }
+                }
+                else if (p.Length == 3 && p[0] == "I")
+                {
+                    string nombre = Path.GetFileName(p[1]);
+                    if (nombre.Length > 0) try { File.WriteAllBytes(Path.Combine(Juegos.CarpetaIconos, nombre), Convert.FromBase64String(p[2])); } catch { }
+                }
+                else if (p.Length == 3 && p[0] == "F")
+                {
+                    string nombre = Path.GetFileName(p[1]);
+                    if (nombre.Length > 0) File.WriteAllBytes(Path.Combine(Carpeta, nombre), Convert.FromBase64String(p[2]));
+                }
+            }
+        Historial.Olvidar();
+        Juegos.Recargar();
+        Botones.Olvidar();
+        Cargas.Olvidar();
+        return true;
+    }
+}
+
+// ---- Botones más usados: cuántas veces se apretó cada botón ----
+static class Botones
+{
+    public static readonly string[] Nombres = { "↑", "↓", "←", "→", "△", "○", "✕", "□", "L1", "R1", "L2", "R2", "L3", "R3", "Create", "Options", "PS", "Panel", "Mute" };
+    static readonly Dictionary<string, long[]> cuentas = new Dictionary<string, long[]>();
+    static readonly Dictionary<string, int> anterior = new Dictionary<string, int>();
+    static DateTime ultimoGuardado = DateTime.Now;
+    static bool cambios;
+
+    static string Archivo(string clave)
+    {
+        var sb = new StringBuilder(); foreach (char c in clave) if (char.IsLetterOrDigit(c)) sb.Append(c);
+        string n = sb.ToString(); if (n.Length > 40) n = n.Substring(n.Length - 40);
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaDualSense", "botones_" + n + ".txt");
+    }
+
+    public static long[] De(string clave)
+    {
+        long[] c;
+        if (cuentas.TryGetValue(clave, out c)) return c;
+        c = new long[Nombres.Length];
+        try
+        {
+            string a = Archivo(clave);
+            if (File.Exists(a))
+            {
+                var p = File.ReadAllText(a).Trim().Split(',');
+                for (int i = 0; i < Math.Min(p.Length, c.Length); i++) long.TryParse(p[i], out c[i]);
+            }
+        }
+        catch { }
+        cuentas[clave] = c;
+        return c;
+    }
+
+    static int Mascara(DualSense.EnVivo l)
+    {
+        int hat = l.B0 & 0x0F, b0 = l.B0, b1 = l.B1, b2 = l.B2, m = 0;
+        if (hat == 7 || hat == 0 || hat == 1) m |= 1 << 0;
+        if (hat == 3 || hat == 4 || hat == 5) m |= 1 << 1;
+        if (hat == 5 || hat == 6 || hat == 7) m |= 1 << 2;
+        if (hat == 1 || hat == 2 || hat == 3) m |= 1 << 3;
+        if ((b0 & 0x80) != 0) m |= 1 << 4; if ((b0 & 0x40) != 0) m |= 1 << 5;
+        if ((b0 & 0x20) != 0) m |= 1 << 6; if ((b0 & 0x10) != 0) m |= 1 << 7;
+        if ((b1 & 0x01) != 0) m |= 1 << 8; if ((b1 & 0x02) != 0) m |= 1 << 9;
+        if (l.L2 > 140) m |= 1 << 10; if (l.R2 > 140) m |= 1 << 11;
+        if ((b1 & 0x40) != 0) m |= 1 << 12; if ((b1 & 0x80) != 0) m |= 1 << 13;
+        if ((b1 & 0x10) != 0) m |= 1 << 14; if ((b1 & 0x20) != 0) m |= 1 << 15;
+        if ((b2 & 0x01) != 0) m |= 1 << 16; if ((b2 & 0x02) != 0) m |= 1 << 17; if ((b2 & 0x04) != 0) m |= 1 << 18;
+        return m;
+    }
+
+    // Se llama 25 veces por segundo con la última lectura: cuenta cada vez que un botón pasa de suelto a apretado
+    public static void Contar(string clave, DualSense.EnVivo l)
+    {
+        int m = Mascara(l), antes;
+        anterior.TryGetValue(clave, out antes);
+        anterior[clave] = m;
+        int nuevos = m & ~antes;
+        if (nuevos == 0) return;
+        var c = De(clave);
+        for (int i = 0; i < c.Length; i++) if ((nuevos & (1 << i)) != 0) c[i]++;
+        cambios = true;
+        Guardar(false);
+    }
+
+    public static void Guardar(bool forzar)
+    {
+        if (!cambios || (!forzar && (DateTime.Now - ultimoGuardado).TotalSeconds < 60)) return;
+        try
+        {
+            foreach (var kv in cuentas)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Archivo(kv.Key)));
+                File.WriteAllText(Archivo(kv.Key), string.Join(",", Array.ConvertAll(kv.Value, x => x.ToString())));
+            }
+            cambios = false; ultimoGuardado = DateTime.Now;
+        }
+        catch { }
+    }
+
+    public static void Reiniciar(string clave)
+    {
+        cuentas[clave] = new long[Nombres.Length];
+        try { File.Delete(Archivo(clave)); } catch { }
+    }
+
+    public static void Olvidar() { cuentas.Clear(); }
+}
+// ---- Sonido de los avisos (se genera en memoria, no usa archivos) ----
+static class SonidoAviso
+{
+    static readonly Dictionary<int, byte[]> cache = new Dictionary<int, byte[]>();
+
+    // tipo: 1 suave, 2 alerta
+    public static void Sonar(int tipo)
+    {
+        if (tipo <= 0) return;
+        try
+        {
+            byte[] wav;
+            if (!cache.TryGetValue(tipo, out wav)) { wav = Crear(tipo); cache[tipo] = wav; }
+            var ms = new MemoryStream(wav);
+            new Thread(() => { try { using (var sp = new System.Media.SoundPlayer(ms)) sp.PlaySync(); } catch { } }) { IsBackground = true }.Start();
+        }
+        catch { }
+    }
+
+    static byte[] Crear(int tipo)
+    {
+        const int tasa = 44100;
+        var notas = tipo == 1
+            ? new[] { new[] { 880.0, 0.14 }, new[] { 1318.5, 0.22 } }                                   // suave: dos notas
+            : new[] { new[] { 1568.0, 0.12 }, new[] { 0, 0.06 }, new[] { 1568.0, 0.12 }, new[] { 0, 0.06 }, new[] { 1568.0, 0.18 } }; // alerta
+        var muestras = new List<short>();
+        double vol = tipo == 1 ? 9000 : 13000;
+        foreach (var n in notas)
+        {
+            int cant = (int)(tasa * n[1]);
+            for (int i = 0; i < cant; i++)
+            {
+                double env = Math.Min(1, Math.Min(i, cant - i) / (tasa * 0.012));
+                muestras.Add(n[0] == 0 ? (short)0 : (short)(Math.Sin(2 * Math.PI * n[0] * i / tasa) * vol * env));
+            }
+        }
+        var ms = new MemoryStream();
+        var w = new BinaryWriter(ms);
+        int datos = muestras.Count * 2;
+        w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write(36 + datos); w.Write(Encoding.ASCII.GetBytes("WAVEfmt "));
+        w.Write(16); w.Write((short)1); w.Write((short)1); w.Write(tasa); w.Write(tasa * 2); w.Write((short)2); w.Write((short)16);
+        w.Write(Encoding.ASCII.GetBytes("data")); w.Write(datos);
+        foreach (var m in muestras) w.Write(m);
+        return ms.ToArray();
+    }
+}
+
+// ---- Al terminar de cargar: suspender o apagar la PC (con 60 segundos para cancelar) ----
+class CuentaRegresiva : Form
+{
+    readonly System.Windows.Forms.Timer reloj = new System.Windows.Forms.Timer { Interval = 1000 };
+    int quedan = 60;
+    readonly bool apagar;
+    readonly Rectangle botonCancelar = new Rectangle(110, 150, 200, 44);
+    bool sobre;
+    float esc = 1;
+
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+
+    public CuentaRegresiva(bool apagar)
+    {
+        this.apagar = apagar;
+        FormBorderStyle = FormBorderStyle.None; TopMost = true; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterScreen;
+        DoubleBuffered = true; BackColor = Color.FromArgb(24, 24, 28); KeyPreview = true;
+        using (var g = CreateGraphics()) esc = g.DpiX / 96f;
+        Size = new Size((int)(420 * esc), (int)(220 * esc));
+        Region = new Region(Dibujo.Redondeado(new RectangleF(0, 0, Width, Height), 16 * esc));
+        reloj.Tick += (s, e) =>
+        {
+            quedan--;
+            if (quedan <= 0) { reloj.Stop(); Close(); Ejecutar(); }
+            else Invalidate();
+        };
+    }
+
+    public void Iniciar()
+    {
+        Show();
+        keybd_event(0x12, 0, 0, UIntPtr.Zero); keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        SetForegroundWindow(Handle);
+        reloj.Start();
+        SonidoAviso.Sonar(2);
+    }
+
+    void Ejecutar()
+    {
+        try
+        {
+            if (apagar) System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("shutdown", "/s /t 0") { CreateNoWindow = true, UseShellExecute = false });
+            else Application.SetSuspendState(PowerState.Suspend, false, false);
+        }
+        catch { }
+    }
+
+    public void Cancelar() { reloj.Stop(); Close(); }
+
+    protected override void OnKeyDown(KeyEventArgs e) { base.OnKeyDown(e); if (e.KeyCode == Keys.Escape || e.KeyCode == Keys.Enter) Cancelar(); }
+    protected override void OnMouseMove(MouseEventArgs e) { base.OnMouseMove(e); bool s = Escalado(botonCancelar).Contains(e.Location); if (s != sobre) { sobre = s; Cursor = s ? Cursors.Hand : Cursors.Default; Invalidate(); } }
+    protected override void OnMouseClick(MouseEventArgs e) { base.OnMouseClick(e); if (Escalado(botonCancelar).Contains(e.Location)) Cancelar(); }
+    Rectangle Escalado(Rectangle r) { return new Rectangle((int)(r.X * esc), (int)(r.Y * esc), (int)(r.Width * esc), (int)(r.Height * esc)); }
+
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics; g.ScaleTransform(esc, esc); g.SmoothingMode = SmoothingMode.AntiAlias;
+        using (var p = new Pen(Color.FromArgb(90, 90, 100), 2)) using (var borde = Dibujo.Redondeado(new RectangleF(1, 1, 418, 218), 16)) g.DrawPath(p, borde);
+        using (var fT = new Font("Segoe UI", 18, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var fN = new Font("Segoe UI", 40, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var fS = new Font("Segoe UI", 13.5f, GraphicsUnit.Pixel))
+        using (var fB = new Font("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel))
+        {
+            var fl = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
+            TextRenderer.DrawText(g, "El control terminó de cargar", fT, new Rectangle(0, 18, 420, 28), Color.FromArgb(240, 240, 244), fl);
+            TextRenderer.DrawText(g, (apagar ? "La PC se va a apagar en " : "La PC se va a suspender en ") + quedan + " s", fS, new Rectangle(0, 52, 420, 24), Color.FromArgb(170, 170, 180), fl);
+            TextRenderer.DrawText(g, quedan.ToString(), fN, new Rectangle(0, 80, 420, 60), Color.FromArgb(255, 190, 70), fl);
+            using (var path = Dibujo.Redondeado(botonCancelar, 10))
+            using (var b = new SolidBrush(sobre ? Color.FromArgb(100, 160, 250) : Color.FromArgb(76, 141, 246))) g.FillPath(b, path);
+            TextRenderer.DrawText(g, "Cancelar (○)", fB, botonCancelar, Color.White, fl);
+        }
+    }
+
+    protected override void OnFormClosed(FormClosedEventArgs e) { reloj.Dispose(); base.OnFormClosed(e); }
+}
+
+// ---- Actualizaciones automáticas desde GitHub ----
+static class Actualizador
+{
+    public const string Version = "2.8.0";
+    public const string Repo = "EvolucionAAR/bateria-dualsense";
+    public static string Nueva, UrlNueva, Estado = "";
+    public static bool Buscando, Descargando;
+
+    static int[] Partes(string v)
+    {
+        var p = (v ?? "0").TrimStart('v', 'V').Split('.');
+        var r = new int[3];
+        for (int i = 0; i < 3 && i < p.Length; i++) int.TryParse(p[i], out r[i]);
+        return r;
+    }
+    public static bool EsMasNueva(string v)
+    {
+        var a = Partes(v); var b = Partes(Version);
+        for (int i = 0; i < 3; i++) if (a[i] != b[i]) return a[i] > b[i];
+        return false;
+    }
+
+    // Los archivos se leen directo del repositorio: version.txt (número) y BateriaDualSense.exe (el programa)
+    static string Raw(string archivo) { return "https://raw.githubusercontent.com/" + Repo + "/main/" + archivo; }
+
+    // Devuelve true si hay una versión nueva
+    public static bool Buscar()
+    {
+        Buscando = true;
+        try
+        {
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072; // conexión segura (TLS 1.2)
+            using (var wc = new WebClient())
+            {
+                wc.Headers.Add("User-Agent", "BateriaDualSense");
+                wc.Headers.Add("Cache-Control", "no-cache");
+                string v = wc.DownloadString(Raw("version.txt") + "?t=" + DateTime.UtcNow.Ticks).Trim();
+                if (!Regex.IsMatch(v, @"^\d+\.\d+\.\d+$")) { Estado = "No se pudo leer la versión publicada."; return false; }
+                if (EsMasNueva(v))
+                {
+                    Nueva = v; UrlNueva = Raw("BateriaDualSense.exe") + "?v=" + v;
+                    Estado = "Hay una versión nueva: " + Nueva;
+                    return true;
+                }
+                Nueva = null; Estado = "Estás usando la última versión.";
+                return false;
+            }
+        }
+        catch { Estado = "No se pudo buscar (¿sin internet?)."; return false; }
+        finally { Buscando = false; }
+    }
+
+    // Descarga la versión nueva, la pone en lugar de la actual y reinicia el programa
+    public static bool Actualizar()
+    {
+        if (UrlNueva == null) return false;
+        Descargando = true;
+        try
+        {
+            string exe = Application.ExecutablePath, dir = Path.GetDirectoryName(exe);
+            string nuevo = Path.Combine(dir, "BateriaDualSense.nuevo.exe"), viejo = Path.Combine(dir, "BateriaDualSense.viejo.exe");
+            ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+            using (var wc = new WebClient()) { wc.Headers.Add("User-Agent", "BateriaDualSense"); wc.DownloadFile(UrlNueva, nuevo); }
+            if (new FileInfo(nuevo).Length < 50000) { File.Delete(nuevo); Estado = "La descarga salió incompleta. Probá de nuevo."; return false; }
+            if (File.Exists(viejo)) File.Delete(viejo);
+            File.Move(exe, viejo);          // Windows permite renombrar el programa aunque esté abierto
+            File.Move(nuevo, exe);
+            System.Diagnostics.Process.Start(exe, "--actualizado");
+            return true;
+        }
+        catch { Estado = "No se pudo actualizar. Probá de nuevo más tarde."; return false; }
+        finally { Descargando = false; }
+    }
+
+    // Al arrancar la versión nueva: borrar la anterior
+    public static void Limpiar()
+    {
+        try { string v = Path.Combine(Path.GetDirectoryName(Application.ExecutablePath), "BateriaDualSense.viejo.exe"); if (File.Exists(v)) File.Delete(v); } catch { }
+    }
+}
+
+// ---- Registro de cada carga: puerto, cuánto tardó y cuánto cargó ----
+class Carga { public DateTime Inicio, Fin; public int Desde, Hasta; public string Puerto; }
+
+static class Cargas
+{
+    static readonly Dictionary<string, List<Carga>> datos = new Dictionary<string, List<Carga>>();
+    static readonly Dictionary<string, Carga> enCurso = new Dictionary<string, Carga>();
+
+    static string Archivo(string clave)
+    {
+        var sb = new StringBuilder(); foreach (char c in clave) if (char.IsLetterOrDigit(c)) sb.Append(c);
+        string n = sb.ToString(); if (n.Length > 40) n = n.Substring(n.Length - 40);
+        return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaDualSense", "cargas_" + n + ".txt");
+    }
+
+    public static List<Carga> De(string clave)
+    {
+        List<Carga> l;
+        if (datos.TryGetValue(clave, out l)) return l;
+        l = new List<Carga>();
+        try
+        {
+            if (File.Exists(Archivo(clave)))
+                foreach (var linea in File.ReadAllLines(Archivo(clave)))
+                {
+                    var p = linea.Split(';');
+                    if (p.Length != 5) continue;
+                    long a, b; int d, h;
+                    if (long.TryParse(p[0], out a) && long.TryParse(p[1], out b) && int.TryParse(p[2], out d) && int.TryParse(p[3], out h))
+                        l.Add(new Carga { Inicio = new DateTime(a), Fin = new DateTime(b), Desde = d, Hasta = h, Puerto = p[4] });
+                }
+        }
+        catch { }
+        datos[clave] = l;
+        return l;
+    }
+
+    // Se llama en cada lectura del control
+    public static void Registrar(string clave, bool conectado, bool cargando, bool lleno, int porcentaje, string puerto)
+    {
+        Carga c;
+        enCurso.TryGetValue(clave, out c);
+        bool carga = conectado && (cargando || lleno);
+        if (carga && c == null && !lleno) { enCurso[clave] = new Carga { Inicio = DateTime.Now, Desde = porcentaje, Puerto = puerto ?? "Cable USB" }; return; }
+        if (c == null) return;
+        if (carga && !lleno) { c.Hasta = porcentaje; return; }
+        // Terminó (se llenó o se desenchufó): guardar si cargó al menos un 20%
+        c.Fin = DateTime.Now; c.Hasta = lleno ? 100 : Math.Max(c.Hasta, porcentaje);
+        enCurso.Remove(clave);
+        if (c.Hasta - c.Desde >= 20 && (c.Fin - c.Inicio).TotalMinutes >= 10)
+        {
+            De(clave).Add(c);
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Archivo(clave)));
+                File.AppendAllText(Archivo(clave), c.Inicio.Ticks + ";" + c.Fin.Ticks + ";" + c.Desde + ";" + c.Hasta + ";" + c.Puerto + Environment.NewLine);
+            }
+            catch { }
+        }
+    }
+
+    public static Carga Actual(string clave) { Carga c; enCurso.TryGetValue(clave, out c); return c; }
+
+    // Minutos que tardaría una carga de 0 a 100% (promedio), por puerto o de todas
+    public static double MinutosCompleta(IEnumerable<Carga> l, out int cant)
+    {
+        double pts = 0, min = 0; cant = 0;
+        foreach (var c in l) { pts += c.Hasta - c.Desde; min += (c.Fin - c.Inicio).TotalMinutes; cant++; }
+        return pts > 0 ? min / pts * 100 : 0;
+    }
+
+    public static void Olvidar() { datos.Clear(); }
+}
+// ---- Panel rápido: se abre con PS + Options encima de todo y se maneja con el control ----
+static class Parlantes
+{
+    [ComImport, Guid("BCDE0395-E52F-467C-8E3D-C4579291692E")] class Enumerador { }
+    [ComImport, Guid("A95664D2-9614-4F35-A746-DE8DB63617E6"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDeviceEnumerator
+    {
+        [PreserveSig] int EnumAudioEndpoints(int flujo, int estado, out IntPtr lista);
+        [PreserveSig] int GetDefaultAudioEndpoint(int flujo, int rol, out IMMDevice disp);
+    }
+    [ComImport, Guid("D666063F-1587-4E43-81F1-B948E807363F"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IMMDevice { [PreserveSig] int Activate(ref Guid iid, int ctx, IntPtr p, [MarshalAs(UnmanagedType.IUnknown)] out object o); }
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolume
+    {
+        [PreserveSig] int RegisterControlChangeNotify(IntPtr p);
+        [PreserveSig] int UnregisterControlChangeNotify(IntPtr p);
+        [PreserveSig] int GetChannelCount(out uint c);
+        [PreserveSig] int SetMasterVolumeLevel(float l, ref Guid g);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float l, ref Guid g);
+        [PreserveSig] int GetMasterVolumeLevel(out float l);
+        [PreserveSig] int GetMasterVolumeLevelScalar(out float l);
+    }
+    static IAudioEndpointVolume Vol()
+    {
+        var en = (IMMDeviceEnumerator)new Enumerador();
+        IMMDevice d;
+        if (en.GetDefaultAudioEndpoint(0 /* reproducción */, 0, out d) != 0 || d == null) return null;
+        var iid = typeof(IAudioEndpointVolume).GUID; object o;
+        if (d.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) return null;
+        return o as IAudioEndpointVolume;
+    }
+    public static int Leer() { try { var v = Vol(); float f; return v != null && v.GetMasterVolumeLevelScalar(out f) == 0 ? (int)Math.Round(f * 100) : -1; } catch { return -1; } }
+    public static void Poner(int porc) { try { var v = Vol(); var g = Guid.Empty; if (v != null) v.SetMasterVolumeLevelScalar(Math.Max(0, Math.Min(100, porc)) / 100f, ref g); } catch { } }
+}
+
+class PanelRapido : Form
+{
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+    [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
+
+    readonly AppBandeja app;
+    IntPtr anterior;
+    int sel = 1;
+    float esc = 1;
+    DateTime confirmarApagar = DateTime.MinValue;
+    string mensaje; DateTime mensajeHasta;
+
+    // Opciones del panel (la 0 es el encabezado con la batería)
+    enum Op { Perfil = 1, Luz, Ahorro, Cartel, Volumen, Buscar, AlCargar, Apagar, Abrir, Cerrar }
+    const int Primera = 1, Ultima = 10;
+    static readonly string[] OpcionesCargar = { "Nada", "Suspender PC", "Apagar PC" };
+    static readonly int[] Luces = { -1, -2, 0xFF0000, 0xFF6A00, 0xFFD000, 0x00FF40, 0x00D0FF, 0x0040FF, 0x8A00FF, 0xFF00A0 };
+    static readonly string[] NombresLuces = { "Original", "Según batería", "Rojo", "Naranja", "Amarillo", "Verde", "Celeste", "Azul", "Violeta", "Rosa" };
+
+    public PanelRapido(AppBandeja app)
+    {
+        this.app = app;
+        FormBorderStyle = FormBorderStyle.None;
+        ShowInTaskbar = false;
+        TopMost = true;
+        StartPosition = FormStartPosition.Manual;
+        KeyPreview = true;
+        DoubleBuffered = true;
+        BackColor = Color.FromArgb(24, 24, 28);
+        using (var g = CreateGraphics()) esc = g.DpiX / 96f;
+        Size = new Size((int)(440 * esc), (int)(AltoTotal() * esc));
+        var reloj = new System.Windows.Forms.Timer { Interval = 500 };
+        reloj.Tick += (s, e) => Invalidate();   // refrescar batería y volumen
+        reloj.Start();
+        FormClosed += (s, e) => reloj.Dispose();
+    }
+
+    int AltoTotal() { return 66 + Math.Max(1, Controles().Count) * 30 + 12 + (Ultima - Primera + 1) * 44 + 46; }
+    List<Dispositivo> Controles() { return app.Ultimos.FindAll(d => d.EsDualSense); }
+
+    public void Abrir()
+    {
+        anterior = GetForegroundWindow();
+        var pant = Screen.FromHandle(anterior).Bounds;
+        Size = new Size((int)(440 * esc), (int)(AltoTotal() * esc));
+        Location = new Point(pant.X + (pant.Width - Width) / 2, pant.Y + (pant.Height - Height) / 2);
+        var viejaRegion = Region;
+        using (var forma = Dibujo.Redondeado(new RectangleF(0, 0, Width, Height), 16 * esc)) Region = new Region(forma);
+        if (viejaRegion != null) viejaRegion.Dispose();
+        Show();
+        // Windows no deja tomar el foco desde un programa en segundo plano: tocar Alt lo habilita
+        keybd_event(0x12, 0, 0, UIntPtr.Zero); keybd_event(0x12, 0, 2, UIntPtr.Zero);
+        SetForegroundWindow(Handle);
+        Activate();
+        sel = Primera;
+        Invalidate();
+    }
+
+    public void Cerrar()
+    {
+        Hide();
+        if (anterior != IntPtr.Zero) { keybd_event(0x12, 0, 0, UIntPtr.Zero); keybd_event(0x12, 0, 2, UIntPtr.Zero); SetForegroundWindow(anterior); }
+    }
+
+    // ---- Botones del control (los manda el programa 25 veces por segundo) ----
+    public void Boton(string cual)
+    {
+        if (!Visible) return;
+        switch (cual)
+        {
+            case "arriba": sel = sel <= Primera ? Ultima : sel - 1; break;
+            case "abajo": sel = sel >= Ultima ? Primera : sel + 1; break;
+            case "izq": Cambiar(-1); break;
+            case "der": Cambiar(+1); break;
+            case "x": Elegir(); break;
+            case "o": Cerrar(); return;
+        }
+        Invalidate();
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (e.KeyCode == Keys.Up) Boton("arriba"); else if (e.KeyCode == Keys.Down) Boton("abajo");
+        else if (e.KeyCode == Keys.Left) Boton("izq"); else if (e.KeyCode == Keys.Right) Boton("der");
+        else if (e.KeyCode == Keys.Enter || e.KeyCode == Keys.Space) Boton("x");
+        else if (e.KeyCode == Keys.Escape) Boton("o");
+    }
+
+    protected override void OnMouseClick(MouseEventArgs e)
+    {
+        base.OnMouseClick(e);
+        int y = (int)(e.Y / esc);
+        int ini = 66 + Math.Max(1, Controles().Count) * 30 + 12;
+        int fila = (y - ini) / 44 + Primera;
+        if (y >= ini && fila >= Primera && fila <= Ultima)
+        {
+            sel = fila;
+            float x = e.X / esc;
+            if ((sel == (int)Op.Perfil || sel == (int)Op.Luz || sel == (int)Op.Volumen || sel == (int)Op.AlCargar) && x > 230) Cambiar(x > 380 ? +1 : x < 260 ? -1 : +1);
+            else Elegir();
+            Invalidate();
+        }
+    }
+
+    void Aviso(string t) { mensaje = t; mensajeHasta = DateTime.Now.AddSeconds(2.5); }
+
+    void Cambiar(int dir)
+    {
+        var ctl = Controles();
+        switch ((Op)sel)
+        {
+            case Op.Perfil:
+            {
+                var l = AppBandeja.LeerPerfiles();
+                if (l.Count == 0) { Aviso("Creá perfiles en Configuración → Perfiles"); return; }
+                int act = AppBandeja.LeerInt("PerfilActivo", -1);
+                app.UsarPerfil(((act + dir) % l.Count + l.Count) % l.Count);
+                break;
+            }
+            case Op.Luz:
+            {
+                if (ctl.Count == 0) return;
+                int i = Array.IndexOf(Luces, AppBandeja.LeerColor(ctl[0].Clave)); if (i < 0) i = 0;
+                int nuevo = Luces[((i + dir) % Luces.Length + Luces.Length) % Luces.Length];
+                foreach (var d in ctl) AppBandeja.GuardarColor(d.Clave, nuevo);
+                app.ReaplicarTodas();
+                break;
+            }
+            case Op.Volumen:
+            {
+                int v = Parlantes.Leer(); if (v < 0) return;
+                Parlantes.Poner(v + dir * 5);
+                break;
+            }
+            case Op.AlCargar:
+                AppBandeja.GuardarInt("AlCargar", ((AppBandeja.LeerInt("AlCargar", 0) + dir) % 3 + 3) % 3);
+                break;
+            default: Elegir(); break;
+        }
+    }
+
+    void Elegir()
+    {
+        var ctl = Controles();
+        switch ((Op)sel)
+        {
+            case Op.Perfil: case Op.Luz: case Op.Volumen: case Op.AlCargar: Cambiar(+1); break;
+            case Op.Ahorro:
+                if (ctl.Count == 0) return;
+                bool nuevo = !AppBandeja.LeerAhorro(ctl[0].Clave);
+                foreach (var d in ctl) AppBandeja.GuardarAhorro(d.Clave, nuevo);
+                app.ReaplicarTodas();
+                break;
+            case Op.Cartel: app.AlternarCartel(); break;
+            case Op.Buscar: foreach (var d in ctl) app.Buscar(d.Clave); Aviso("El control vibra y parpadea"); break;
+            case Op.Apagar:
+            {
+                var bt = ctl.Find(d => app.EsBluetooth(d.Clave));
+                if (bt == null) { Aviso("Solo se puede apagar por Bluetooth"); return; }
+                if ((DateTime.Now - confirmarApagar).TotalSeconds < 4) { Cerrar(); app.ApagarControl(bt.Clave); }
+                else { confirmarApagar = DateTime.Now; Aviso("Tocá ✕ otra vez para apagarlo"); }
+                break;
+            }
+            case Op.Abrir: Cerrar(); app.AbrirVentanaPublica(); break;
+            case Op.Cerrar: Cerrar(); break;
+        }
+    }
+
+    // ---- Dibujo ----
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.ScaleTransform(esc, esc);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+        Color texto = Color.FromArgb(240, 240, 244), gris = Color.FromArgb(160, 160, 170), azul = Color.FromArgb(76, 141, 246), verde = Color.FromArgb(63, 200, 90), rojo = Color.FromArgb(240, 82, 82);
+        using (var fT = new Font("Segoe UI", 18, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var fN = new Font("Segoe UI", 14.5f, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var fR = new Font("Segoe UI", 14, FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var fS = new Font("Segoe UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel))
+        {
+            using (var p = new Pen(Color.FromArgb(90, 90, 100), 2)) using (var borde = Dibujo.Redondeado(new RectangleF(1, 1, 438, AltoTotal() - 2), 16)) g.DrawPath(p, borde);
+            T(g, "Panel rápido", fT, texto, new Rectangle(22, 16, 300, 28), false);
+            T(g, "PS + Options", fS, gris, new Rectangle(240, 18, 178, 24), true, true);
+
+            // Batería de cada control
+            int y = 58;
+            var ctl = Controles();
+            if (ctl.Count == 0) { T(g, "No hay controles conectados", fR, gris, new Rectangle(22, y, 380, 26), false); y += 30; }
+            foreach (var d in ctl)
+            {
+                bool baja = !d.Cargando && !d.Lleno && d.Porcentaje < 20;
+                Color c = baja ? rojo : (d.Cargando || d.Lleno) ? verde : azul;
+                using (var p = new Pen(gris, 1.6f)) g.DrawRectangle(p, 22, y + 7, 26, 13);
+                using (var b = new SolidBrush(gris)) g.FillRectangle(b, 49, y + 11, 3, 5);
+                using (var b = new SolidBrush(c)) g.FillRectangle(b, 24.5f, y + 9.5f, 21 * Math.Max(0.08f, d.Porcentaje / 100f), 8);
+                T(g, d.Nombre, fN, texto, new Rectangle(62, y, 200, 26), false);
+                T(g, d.Porcentaje + "%" + (d.Cargando && !d.Lleno ? " · cargando" : ""), fR, baja ? rojo : texto, new Rectangle(200, y, 218, 26), true, true);
+                y += 30;
+            }
+            y += 12;
+
+            // Opciones
+            var primero = ctl.Count > 0 ? ctl[0] : null;
+            var perfiles = AppBandeja.LeerPerfiles(); int act = AppBandeja.LeerInt("PerfilActivo", -1);
+            int col = primero == null ? -1 : AppBandeja.LeerColor(primero.Clave);
+            int iLuz = Math.Max(0, Array.IndexOf(Luces, col));
+            int vol = Parlantes.Leer();
+            var filas = new[]
+            {
+                new[] { "Perfil", perfiles.Count == 0 ? "Sin perfiles" : act >= 0 && act < perfiles.Count ? perfiles[act].Nombre : "Ninguno", "<>" },
+                new[] { "Luz del control", NombresLuces[iLuz], "<>" },
+                new[] { "Modo ahorro", primero != null && AppBandeja.LeerAhorro(primero.Clave) ? "Activado" : "Desactivado", "" },
+                new[] { "Batería encima del juego", "Mostrar / ocultar", "" },
+                new[] { "Volumen de la PC", vol < 0 ? "–" : vol + "%", "<>" },
+                new[] { "Buscar el control", "Vibra y parpadea", "" },
+                new[] { "Al terminar de cargar", OpcionesCargar[Math.Max(0, Math.Min(2, AppBandeja.LeerInt("AlCargar", 0)))], "<>" },
+                new[] { "Apagar el control", "Solo Bluetooth", "" },
+                new[] { "Abrir el programa", "", "" },
+                new[] { "Cerrar el panel", "○", "" },
+            };
+            for (int i = 0; i < filas.Length; i++)
+            {
+                var r = new Rectangle(12, y, 416, 40);
+                bool s = sel == i + Primera;
+                if (s)
+                    using (var path = Dibujo.Redondeado(r, 9))
+                    {
+                        using (var b = new SolidBrush(Color.FromArgb(50, 76, 141, 246))) g.FillPath(b, path);
+                        using (var p = new Pen(azul, 2)) g.DrawPath(p, path);
+                    }
+                T(g, filas[i][0], fN, texto, new Rectangle(r.X + 14, r.Y, 210, r.Height), false);
+                string val = filas[i][1];
+                if (filas[i][2] == "<>") val = "‹  " + val + "  ›";
+                T(g, val, fR, s ? texto : gris, new Rectangle(r.X + 200, r.Y, r.Width - 214, r.Height), true, true);
+                if (i + Primera == (int)Op.Luz && col >= 0)
+                    using (var b = new SolidBrush(Color.FromArgb(255, (col >> 16) & 255, (col >> 8) & 255, col & 255))) g.FillEllipse(b, r.X + 196, r.Y + 13, 14, 14);
+                if (i + Primera == (int)Op.Volumen && vol >= 0)
+                {
+                    using (var b = new SolidBrush(Color.FromArgb(60, 60, 68))) g.FillRectangle(b, r.X + 14, r.Bottom - 6, 180, 3);
+                    using (var b = new SolidBrush(azul)) g.FillRectangle(b, r.X + 14, r.Bottom - 6, 180 * vol / 100f, 3);
+                }
+                y += 44;
+            }
+
+            // Pie: ayuda o mensaje
+            string pie = DateTime.Now < mensajeHasta ? mensaje : "↑↓ moverse   ←→ cambiar   ✕ elegir   ○ cerrar";
+            T(g, pie, fS, DateTime.Now < mensajeHasta ? Color.FromArgb(255, 200, 90) : gris, new Rectangle(12, y + 6, 416, 26), true);
+        }
+    }
+
+    static void T(Graphics g, string s, Font f, Color c, Rectangle r, bool centro, bool derecha = false)
+    {
+        var fl = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
+        fl |= derecha ? TextFormatFlags.Right : centro ? TextFormatFlags.HorizontalCenter : TextFormatFlags.Left;
+        TextRenderer.DrawText(g, s, f, r, c, fl);
+    }
+
+    protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); }
+}
+// ---- Lectura del control por HID (sin drivers ni programas extra) ----
+static class DualSense
+{
+    const ushort VID_SONY = 0x054C;
+    static readonly ushort[] PIDS = { 0x0CE6 /* DualSense */, 0x0DF2 /* DualSense Edge */ };
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SP_DEVICE_INTERFACE_DATA { public int cbSize; public Guid Clase; public int Flags; public IntPtr Reservado; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct HIDD_ATTRIBUTES { public int Size; public ushort VendorID; public ushort ProductID; public ushort Version; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct HIDP_CAPS
+    {
+        public ushort Usage, UsagePage, InputReportByteLength, OutputReportByteLength, FeatureReportByteLength;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 17)] public ushort[] Reserved;
+        public ushort NumberLinkCollectionNodes, NumberInputButtonCaps, NumberInputValueCaps, NumberInputDataIndices,
+            NumberOutputButtonCaps, NumberOutputValueCaps, NumberOutputDataIndices,
+            NumberFeatureButtonCaps, NumberFeatureValueCaps, NumberFeatureDataIndices;
+    }
+
+    [DllImport("hid.dll")] static extern void HidD_GetHidGuid(out Guid g);
+    [DllImport("hid.dll")] static extern bool HidD_GetAttributes(SafeFileHandle h, ref HIDD_ATTRIBUTES a);
+    [DllImport("hid.dll")] static extern bool HidD_GetPreparsedData(SafeFileHandle h, out IntPtr p);
+    [DllImport("hid.dll")] static extern bool HidD_FreePreparsedData(IntPtr p);
+    [DllImport("hid.dll")] static extern int HidP_GetCaps(IntPtr p, ref HIDP_CAPS c);
+    [DllImport("hid.dll")] static extern bool HidD_GetFeature(SafeFileHandle h, byte[] b, int len);
+
+    [DllImport("setupapi.dll", SetLastError = true)]
+    static extern IntPtr SetupDiGetClassDevs(ref Guid g, IntPtr e, IntPtr w, int flags);
+    [DllImport("setupapi.dll", SetLastError = true)]
+    static extern bool SetupDiEnumDeviceInterfaces(IntPtr set, IntPtr di, ref Guid g, int idx, ref SP_DEVICE_INTERFACE_DATA d);
+    [DllImport("setupapi.dll", SetLastError = true, EntryPoint = "SetupDiGetDeviceInterfaceDetailW")]
+    static extern bool SetupDiGetDeviceInterfaceDetail(IntPtr set, ref SP_DEVICE_INTERFACE_DATA d, IntPtr det, int size, out int req, IntPtr di);
+    [DllImport("setupapi.dll")] static extern bool SetupDiDestroyDeviceInfoList(IntPtr set);
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFile(string n, uint acc, uint share, IntPtr sa, uint disp, uint flags, IntPtr t);
+
+    const int DIGCF_PRESENT = 0x2, DIGCF_DEVICEINTERFACE = 0x10;
+    const uint GENERIC_READ = 0x80000000, GENERIC_WRITE = 0x40000000, SHARE_RW = 3, OPEN_EXISTING = 3, OVERLAPPED = 0x40000000;
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool WriteFile(SafeFileHandle h, byte[] buf, int len, out int escritos, IntPtr ov);
+
+    // Lee todos los DualSense conectados (uno o varios)
+    public static List<EstadoControl> LeerTodos()
+    {
+        var lista = new List<EstadoControl>();
+        foreach (var ruta in Rutas())
+        {
+            EstadoControl est = null;
+            try { est = LeerDe(ruta); } catch (Exception ex) { Registro.Error("Leer " + ruta, ex); }
+            if (est == null) continue;
+            // El mismo control enchufado por cable y Bluetooth a la vez: quedarse con el cable
+            var ya = lista.Find(x => x.Clave == est.Clave);
+            if (ya != null) { if (ya.Bluetooth && !est.Bluetooth) lista[lista.IndexOf(ya)] = est; continue; }
+            lista.Add(est);
+        }
+        return lista;
+    }
+
+    static System.Collections.Generic.List<string> Rutas()
+    {
+        var lista = new System.Collections.Generic.List<string>();
+        Guid g; HidD_GetHidGuid(out g);
+        IntPtr set = SetupDiGetClassDevs(ref g, IntPtr.Zero, IntPtr.Zero, DIGCF_PRESENT | DIGCF_DEVICEINTERFACE);
+        if (set == IntPtr.Zero || set == new IntPtr(-1)) return lista;
+        try
+        {
+            for (int i = 0; ; i++)
+            {
+                var d = new SP_DEVICE_INTERFACE_DATA(); d.cbSize = Marshal.SizeOf(d);
+                if (!SetupDiEnumDeviceInterfaces(set, IntPtr.Zero, ref g, i, ref d)) break;
+                int req;
+                SetupDiGetDeviceInterfaceDetail(set, ref d, IntPtr.Zero, 0, out req, IntPtr.Zero);
+                if (req <= 0) continue;
+                IntPtr buf = Marshal.AllocHGlobal(req);
+                try
+                {
+                    Marshal.WriteInt32(buf, IntPtr.Size == 8 ? 8 : 6);
+                    if (SetupDiGetDeviceInterfaceDetail(set, ref d, buf, req, out req, IntPtr.Zero))
+                    {
+                        string ruta = Marshal.PtrToStringUni(new IntPtr(buf.ToInt64() + 4));
+                        string low = ruta.ToLowerInvariant();
+                        if (low.Contains("054c")) lista.Add(ruta); // solo dispositivos Sony
+                    }
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+        }
+        finally { SetupDiDestroyDeviceInfoList(set); }
+        return lista;
+    }
+
+    class Info { public bool Edge, Bluetooth; public int Entrada, Salida, Feature; public string Clave; }
+    static readonly Dictionary<string, Info> infos = new Dictionary<string, Info>();
+
+    // Datos fijos de cada control (se averiguan una sola vez)
+    static Info ObtenerInfo(string ruta)
+    {
+        Info inf;
+        lock (infos) if (infos.TryGetValue(ruta, out inf)) return inf;
+        using (var h0 = CreateFile(ruta, 0, SHARE_RW, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero))
+        {
+            if (h0.IsInvalid) return null;
+            var a = new HIDD_ATTRIBUTES(); a.Size = Marshal.SizeOf(a);
+            if (!HidD_GetAttributes(h0, ref a) || a.VendorID != VID_SONY || Array.IndexOf(PIDS, a.ProductID) < 0) return null;
+            inf = new Info { Edge = a.ProductID == 0x0DF2 };
+            IntPtr pre;
+            if (!HidD_GetPreparsedData(h0, out pre)) return null;
+            try
+            {
+                var caps = new HIDP_CAPS();
+                HidP_GetCaps(pre, ref caps);
+                inf.Entrada = caps.InputReportByteLength; inf.Salida = caps.OutputReportByteLength; inf.Feature = caps.FeatureReportByteLength;
+            }
+            finally { HidD_FreePreparsedData(pre); }
+        }
+        if (inf.Entrada < 64) return null;
+        inf.Bluetooth = inf.Entrada > 64;
+        // Pedir la dirección del control con un límite de 2 s (si el control no responde, se usa otra forma de identificarlo)
+        var tm = Task.Factory.StartNew(() => LeerMac(ruta, inf));
+        string mac = tm.Wait(2000) ? tm.Result : null;
+        inf.Clave = mac ?? ruta;
+        lock (infos) infos[ruta] = inf;
+        return inf;
+    }
+
+    // Dirección única del control (sirve para reconocerlo aunque cambie de cable a Bluetooth)
+    static string LeerMac(string ruta, Info inf)
+    {
+        try
+        {
+            using (var h = CreateFile(ruta, GENERIC_READ | GENERIC_WRITE, SHARE_RW, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero))
+            {
+                if (h.IsInvalid) return null;
+                var f = new byte[Math.Max(inf.Feature, 64)];
+                f[0] = 0x09;
+                if (!HidD_GetFeature(h, f, f.Length)) return null;
+                var sb = new StringBuilder();
+                for (int i = 6; i >= 1; i--) sb.Append(f[i].ToString("X2"));
+                string mac = sb.ToString();
+                if (mac == "000000000000") return null;
+                return mac;
+            }
+        }
+        catch { return null; }
+    }
+
+    static EstadoControl LeerDe(string ruta)
+    {
+        var inf = ObtenerInfo(ruta);
+        if (inf == null) return null;
+        int largoEntrada = inf.Entrada, largoFeature = inf.Feature;
+        bool bluetooth = inf.Bluetooth;
+
+        var h = CreateFile(ruta, GENERIC_READ | GENERIC_WRITE, SHARE_RW, IntPtr.Zero, OPEN_EXISTING, OVERLAPPED, IntPtr.Zero);
+        if (h.IsInvalid) { h.Dispose(); return null; }
+
+        using (var fs = new FileStream(h, FileAccess.ReadWrite, largoEntrada, true))
+        {
+            bool pedidoExtendido = false;
+            var conteo = new int[16]; int validas = 0, ultimoEstado = 0;
+            byte[] entrada = null;
+            for (int intento = 0; intento < 24 && validas < 8; intento++)
+            {
+                var buf = new byte[largoEntrada];
+                var t = fs.ReadAsync(buf, 0, largoEntrada);
+                try { if (!t.Wait(1500)) return null; } catch { return null; }
+                if (t.Result <= 0) return null;
+
+                int pos = -1;
+                if (!bluetooth && buf[0] == 0x01) pos = 53;      // cable USB
+                else if (bluetooth && buf[0] == 0x31) pos = 54;  // Bluetooth (modo completo)
+                else if (bluetooth && buf[0] == 0x01 && !pedidoExtendido)
+                {
+                    // Por Bluetooth el control arranca en modo básico (sin batería).
+                    // Pedir la calibración lo pasa al modo completo.
+                    pedidoExtendido = true;
+                    var f = new byte[Math.Max(largoFeature, 64)];
+                    f[0] = 0x05;
+                    try { HidD_GetFeature(fs.SafeFileHandle, f, f.Length); } catch { }
+                    continue;
+                }
+                if (pos < 0 || pos >= t.Result) continue;
+                // Juntar varias lecturas y quedarse con la que más se repite (descarta saltos sueltos)
+                byte b = buf[pos];
+                conteo[b & 0x0F]++; ultimoEstado = b >> 4; validas++;
+                if (entrada == null)
+                {
+                    int o = buf[0] == 0x31 ? 2 : 1;
+                    entrada = new[] { buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 7], buf[o + 8], buf[o + 9] };
+                }
+            }
+            if (validas == 0) return null;
+            int nivel = 0;
+            for (int i = 1; i < 16; i++) if (conteo[i] > conteo[nivel]) nivel = i;
+            var e = new EstadoControl
+            {
+                Conectado = true,
+                Bluetooth = bluetooth,
+                Edge = inf.Edge,
+                Ruta = ruta,
+                Clave = inf.Clave,
+                Puerto = bluetooth ? null : PuertoUSB.Detectar(ruta),
+                Cargando = ultimoEstado == 0x1,
+                Lleno = ultimoEstado == 0x2,
+                Entrada = entrada
+            };
+            e.Porcentaje = e.Lleno ? 100 : Math.Max(5, Math.Min(100, nivel * 10));
+            return e;
+        }
+    }
+
+    // ---- Color de la luz ----
+    static byte secuencia;
+    static readonly uint[] tablaCrc = CrearTablaCrc();
+    static uint[] CrearTablaCrc()
+    {
+        var t = new uint[256];
+        for (uint i = 0; i < 256; i++) { uint c = i; for (int k = 0; k < 8; k++) c = (c & 1) != 0 ? 0xEDB88320 ^ (c >> 1) : c >> 1; t[i] = c; }
+        return t;
+    }
+    static uint Crc(byte[] datos, int largo, byte semilla)
+    {
+        uint c = 0xFFFFFFFF;
+        c = tablaCrc[(c ^ semilla) & 0xFF] ^ (c >> 8);
+        for (int i = 0; i < largo; i++) c = tablaCrc[(c ^ datos[i]) & 0xFF] ^ (c >> 8);
+        return ~c;
+    }
+
+    // rgb = -1 devuelve la luz original del control. ahorro = luz tenue y sin luces de jugador
+    public static bool EnviarColor(string ruta, int rgb) { return EnviarLuz(ruta, rgb, false); }
+
+    // leds: lucecitas de jugador a mostrar (bits 0-4, de izquierda a derecha); -1 = no tocarlas
+    public static bool EnviarLuz(string ruta, int rgb, bool ahorro, int leds = -1)
+    {
+        if (rgb < 0 && !ahorro && leds >= 0)
+        {
+            // Volver a la luz original y después dibujar la batería en las lucecitas
+            EnviarLuz(ruta, -1, false);
+            return Enviar(ruta, (buf, c) => { buf[c + 1] = 0x10; buf[c + 43] = (byte)leds; });
+        }
+        return Enviar(ruta, (buf, c) =>
+        {
+            if (rgb < 0 && ahorro) rgb = 0x0000FF;   // en ahorro, el azul original pero tenue
+            if (rgb >= 0)
+            {
+                int r = (rgb >> 16) & 0xFF, gg = (rgb >> 8) & 0xFF, b = rgb & 0xFF;
+                if (ahorro) { r = r * 15 / 100; gg = gg * 15 / 100; b = b * 15 / 100; }
+                buf[c + 1] |= 0x04;              // controlar la barra de luz
+                buf[c + 38] |= 0x02;             // permitir cambiar el encendido de la luz
+                buf[c + 41] = 0x02;              // apagar la luz azul de arranque
+                buf[c + 44] = (byte)r; buf[c + 45] = (byte)gg; buf[c + 46] = (byte)b;
+            }
+            else buf[c + 1] = 0x08;              // devolver la luz al control
+
+            if (leds >= 0)
+            {
+                buf[c + 1] |= 0x10;              // lucecitas de jugador = batería
+                buf[c + 43] = (byte)leds;
+            }
+            if (ahorro)
+            {
+                if (leds < 0) { buf[c + 1] |= 0x10; buf[c + 43] = 0x00; }   // apagar las lucecitas de jugador
+                buf[c + 38] |= 0x01;             // controlar el brillo
+                buf[c + 42] = 0x02;              // brillo bajo
+            }
+            else if (rgb >= 0)
+            {
+                buf[c + 38] |= 0x01;
+                buf[c + 42] = 0x00;              // brillo normal
+            }
+        });
+    }
+
+    // Vibración: fuerza 0-255 en cada motor
+    public static bool Vibrar(string ruta, int izquierdo, int derecho)
+    {
+        return Enviar(ruta, (buf, c) =>
+        {
+            buf[c] = 0x01 | 0x02;                // vibración compatible
+            buf[c + 2] = (byte)derecho;
+            buf[c + 3] = (byte)izquierdo;
+        });
+    }
+
+    public static void VibrarUnRato(string ruta, int fuerza, int ms)
+    {
+        new Thread(() => { try { Vibrar(ruta, fuerza, fuerza); Thread.Sleep(ms); Vibrar(ruta, 0, 0); } catch { } }) { IsBackground = true }.Start();
+    }
+
+    // Gatillos con resistencia (para probar los gatillos adaptativos)
+    public static bool Gatillos(string ruta, bool resistencia)
+    {
+        return Enviar(ruta, (buf, c) =>
+        {
+            buf[c] = 0x04 | 0x08;                // efecto en R2 y L2
+            if (resistencia)
+            {
+                buf[c + 10] = 0x01; buf[c + 11] = 0x30; buf[c + 12] = 0xFF;   // R2: resistencia firme desde 1/5 del recorrido
+                buf[c + 21] = 0x01; buf[c + 22] = 0x30; buf[c + 23] = 0xFF;   // L2
+            }
+            else { buf[c + 10] = 0x05; buf[c + 21] = 0x05; }                  // sin resistencia
+        });
+    }
+
+    // Efecto de gatillos por juego: 0 ninguno, 1 suave, 2 firme, 3 tipo arma (resistencia en un tramo)
+    public static bool EfectoGatillos(string ruta, int tipo)
+    {
+        return Enviar(ruta, (buf, c) =>
+        {
+            buf[c] = 0x04 | 0x08;
+            foreach (int o in new[] { c + 10, c + 21 })   // R2 y L2
+            {
+                if (tipo == 1) { buf[o] = 0x01; buf[o + 1] = 0x40; buf[o + 2] = 0x60; }
+                else if (tipo == 2) { buf[o] = 0x01; buf[o + 1] = 0x20; buf[o + 2] = 0xFF; }
+                else if (tipo == 3) { buf[o] = 0x02; buf[o + 1] = 0x60; buf[o + 2] = 0x95; }
+                else buf[o] = 0x05;
+            }
+        });
+    }
+
+    // Luz naranja del botón de silencio
+    public static bool LuzMicrofono(string ruta, bool encendida)
+    {
+        return Enviar(ruta, (buf, c) => { buf[c + 1] |= 0x01; buf[c + 8] = (byte)(encendida ? 1 : 0); });
+    }
+
+    static readonly object bloqueoSalida = new object();
+    static bool Enviar(string ruta, Action<byte[], int> llenar)
+    {
+        var inf = ObtenerInfo(ruta);
+        if (inf == null) return false;
+        lock (bloqueoSalida)
+        {
+            int largo = inf.Bluetooth ? 78 : Math.Max(48, inf.Salida);
+            var buf = new byte[largo];
+            int c;
+            if (inf.Bluetooth) { buf[0] = 0x31; buf[1] = (byte)(secuencia << 4); buf[2] = 0x10; c = 3; secuencia = (byte)((secuencia + 1) & 0x0F); }
+            else { buf[0] = 0x02; c = 1; }
+            llenar(buf, c);
+            if (inf.Bluetooth)
+            {
+                uint crc = Crc(buf, 74, 0xA2);
+                buf[74] = (byte)crc; buf[75] = (byte)(crc >> 8); buf[76] = (byte)(crc >> 16); buf[77] = (byte)(crc >> 24);
+            }
+            using (var h = CreateFile(ruta, GENERIC_READ | GENERIC_WRITE, SHARE_RW, IntPtr.Zero, OPEN_EXISTING, 0, IntPtr.Zero))
+            {
+                if (h.IsInvalid) return false;
+                int esc;
+                return WriteFile(h, buf, buf.Length, out esc, IntPtr.Zero);
+            }
+        }
+    }
+
+    // ---- Apagar el control (solo Bluetooth): Windows corta la conexión y el control se apaga ----
+    [StructLayout(LayoutKind.Sequential)] struct BUSCAR_RADIO { public int dwSize; }
+    [DllImport("bthprops.cpl", SetLastError = true)] static extern IntPtr BluetoothFindFirstRadio(ref BUSCAR_RADIO p, out IntPtr radio);
+    [DllImport("bthprops.cpl", SetLastError = true)] static extern bool BluetoothFindNextRadio(IntPtr busq, out IntPtr radio);
+    [DllImport("bthprops.cpl")] static extern bool BluetoothFindRadioClose(IntPtr busq);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(IntPtr h, uint code, ref ulong inB, int inLen, IntPtr outB, int outLen, out int ret, IntPtr ov);
+
+    public static bool Apagar(string clave)
+    {
+        ulong dir;
+        try { dir = Convert.ToUInt64(clave, 16); } catch { return false; }
+        bool ok = false;
+        var p = new BUSCAR_RADIO { dwSize = 4 };
+        IntPtr radio;
+        IntPtr busq = BluetoothFindFirstRadio(ref p, out radio);
+        if (busq == IntPtr.Zero) return false;
+        try
+        {
+            do
+            {
+                int ret;
+                if (DeviceIoControl(radio, 0x41000C, ref dir, 8, IntPtr.Zero, 0, out ret, IntPtr.Zero)) ok = true;
+                CloseHandle(radio);
+            } while (!ok && BluetoothFindNextRadio(busq, out radio));
+        }
+        finally { BluetoothFindRadioClose(busq); }
+        return ok;
+    }
+
+    // ---- Lectura en vivo para la prueba del control ----
+    public class EnVivo
+    {
+        public volatile bool Activo;
+        public volatile int LX = 128, LY = 128, RX = 128, RY = 128, L2, R2, B0 = 8, B1, B2;
+        public volatile bool Recibiendo;
+        public volatile float IntervaloMs, VariacionMs;   // tiempo entre lecturas (latencia de la conexión)
+        public volatile bool PorBluetooth;
+        // Para la prueba de alcance: lecturas por segundo, cortes y los últimos 60 segundos
+        public volatile int LecturasPorSeg, Cortes, MejorPorSeg;
+        public readonly int[] Ultimos60 = new int[60];
+        public volatile int PosUltimos;
+        public DateTime UltimaLectura = DateTime.MinValue;
+        Thread hilo;
+
+        public void Iniciar(string ruta)
+        {
+            Detener();
+            Activo = true;
+            hilo = new Thread(() => Bucle(ruta)) { IsBackground = true, Name = "Prueba del control" };
+            hilo.Start();
+        }
+
+        public void Detener() { Activo = false; Recibiendo = false; }
+
+        void Bucle(string ruta)
+        {
+            var inf = ObtenerInfo(ruta);
+            if (inf == null) { Activo = false; return; }
+            try
+            {
+                var h = CreateFile(ruta, GENERIC_READ | GENERIC_WRITE, SHARE_RW, IntPtr.Zero, OPEN_EXISTING, OVERLAPPED, IntPtr.Zero);
+                if (h.IsInvalid) { h.Dispose(); Activo = false; return; }
+                PorBluetooth = inf.Bluetooth;
+                var cron = System.Diagnostics.Stopwatch.StartNew();
+                var ultimos = new Queue<double>();
+                double anterior = -1, inicioSeg = 0; int cuentaSeg = 0;
+                using (var fs = new FileStream(h, FileAccess.ReadWrite, inf.Entrada, true))
+                {
+                    var buf = new byte[inf.Entrada];
+                    Task<int> t = null;
+                    while (Activo)
+                    {
+                        if (t == null) t = fs.ReadAsync(buf, 0, buf.Length);
+                        bool listo;
+                        try { listo = t.Wait(500); } catch { break; }      // error de lectura: el control se desconectó
+                        if (!listo)
+                        {
+                            Recibiendo = false;
+                            // Sin datos: el segundo cuenta como 0 lecturas (señal cortada)
+                            double ah = cron.Elapsed.TotalMilliseconds;
+                            if (ah - inicioSeg >= 1000) { LecturasPorSeg = cuentaSeg; Ultimos60[PosUltimos % 60] = cuentaSeg; PosUltimos++; cuentaSeg = 0; inicioSeg = ah; }
+                            continue;                                       // sigue esperando la misma lectura
+                        }
+                        int leidos = t.Result; t = null;
+                        if (leidos <= 0) break;
+                        double ahora = cron.Elapsed.TotalMilliseconds;
+                        UltimaLectura = DateTime.Now;
+                        // Cortes: más de 150 ms sin recibir nada (con buena señal llegan cada pocos ms)
+                        if (anterior >= 0 && ahora - anterior > 150) Cortes++;
+                        cuentaSeg++;
+                        if (ahora - inicioSeg >= 1000)
+                        {
+                            LecturasPorSeg = cuentaSeg;
+                            if (cuentaSeg > MejorPorSeg) MejorPorSeg = cuentaSeg;
+                            Ultimos60[PosUltimos % 60] = cuentaSeg; PosUltimos++;
+                            cuentaSeg = 0; inicioSeg = ahora;
+                        }
+                        if (anterior >= 0)
+                        {
+                            ultimos.Enqueue(ahora - anterior);
+                            if (ultimos.Count > 250) ultimos.Dequeue();
+                            if (ultimos.Count % 10 == 0 || ultimos.Count == 250)
+                            {
+                                double suma = 0, suma2 = 0;
+                                foreach (var x in ultimos) { suma += x; suma2 += x * x; }
+                                double media = suma / ultimos.Count;
+                                IntervaloMs = (float)media;
+                                VariacionMs = (float)Math.Sqrt(Math.Max(0, suma2 / ultimos.Count - media * media));
+                            }
+                        }
+                        anterior = ahora;
+                        int o;
+                        if (buf[0] == 0x31) o = 2; else if (buf[0] == 0x01) o = 1; else continue;
+                        if (buf[0] == 0x01 && inf.Bluetooth)
+                        {   // modo básico por Bluetooth
+                            LX = buf[1]; LY = buf[2]; RX = buf[3]; RY = buf[4];
+                            B0 = buf[5]; B1 = buf[6]; B2 = buf[7]; L2 = buf[8]; R2 = buf[9];
+                        }
+                        else
+                        {
+                            LX = buf[o]; LY = buf[o + 1]; RX = buf[o + 2]; RY = buf[o + 3];
+                            L2 = buf[o + 4]; R2 = buf[o + 5];
+                            B0 = buf[o + 7]; B1 = buf[o + 8]; B2 = buf[o + 9];
+                        }
+                        Recibiendo = true;
+                    }
+                }
+            }
+            catch { }
+            Recibiendo = false;
+            Activo = false;
+        }
+    }
+}
