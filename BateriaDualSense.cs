@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("2.9.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.9.1.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -72,7 +72,15 @@ static class Program
             AppDomain.CurrentDomain.UnhandledException += (s, e) => Registro.Error("General", e.ExceptionObject as Exception);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new AppBandeja());
+            var app = new AppBandeja();
+            if (actualizado)
+            {
+                // Recién actualizado: abrir la ventana en Novedades para ver qué cambió
+                var t = new System.Windows.Forms.Timer { Interval = 800 };
+                t.Tick += (s, e) => { t.Stop(); t.Dispose(); try { app.AbrirNovedades(); } catch (Exception ex) { Registro.Error("Abrir Novedades", ex); } };
+                t.Start();
+            }
+            Application.Run(app);
         }
     }
 }
@@ -615,6 +623,7 @@ class AppBandeja : ApplicationContext
         }, hiloUI);
     }
     public void AbrirVentanaPublica() { AbrirVentana(); }
+    public void AbrirNovedades() { AbrirVentana(); if (ventana != null) ventana.MostrarNovedades(); }
 
     // ---- Panel rápido (PS + Options) ----
     PanelRapido panel;
@@ -3406,6 +3415,12 @@ class Ventana : Form
     readonly Interfaz ui = new Interfaz();
     readonly AppBandeja app;
 
+    public void MostrarNovedades()
+    {
+        ui.Categoria = Cat.Config; ui.PestanaConfig = 5; ui.VersionNotas = 0;
+        AjustarAlto(); ui.Mouse = new Point(-1, -1); Invalidate();
+    }
+
     [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr h, int attr, ref int val, int size);
 
     public Ventana(AppBandeja app)
@@ -5249,7 +5264,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "2.9.0";
+    public const string Version = "2.9.1";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -5413,9 +5428,13 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Al actualizar, el programa se vuelve a abrir con la ventana a la vista.",
+            "Esa ventana se abre directo en Novedades, para ver qué cambió."
+        },
         new[] {
             "Arriba se ve si el Bluetooth de la PC está encendido, con un interruptor.",
             "Botón de opciones en cada tarjeta: buscar, apagar, ver detalles y quitar.",
