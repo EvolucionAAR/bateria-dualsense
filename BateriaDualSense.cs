@@ -2447,6 +2447,19 @@ class Interfaz
     }
 
     public int VersionNotas;   // qué versión se está mirando en Novedades
+    public int NotasDesde;     // primera pastilla visible
+
+    void Flecha(Graphics g, Rectangle r, string s, bool activa, Action accion)
+    {
+        bool hov = activa && r.Contains(Mouse);
+        using (var path = Dibujo.Redondeado(r, 14))
+        {
+            using (var b = new SolidBrush(hov ? CSel : CCaja)) g.FillPath(b, path);
+            using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+        }
+        Texto(g, s, FNombre, activa ? CTexto : Color.FromArgb(90, CGris), r, true);
+        if (activa) Zonas.Add(new KeyValuePair<Rectangle, Action>(r, accion));
+    }
     static int AltoNovedades() { int m = 0; foreach (var n in Novedades.Notas) m = Math.Max(m, n.Length); return 62 + m * 26 + 12; }
 
     void PintarNovedades(Graphics g, Rectangle r)
@@ -2454,11 +2467,22 @@ class Interfaz
         Panel(g, r);
         Texto(g, "Novedades", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 200, 22), false);
         MarcarSi(g, Rectangle.Inflate(r, -6, -2), "Novedades");
-        // Una pastilla por versión, a la derecha (la primera es la más nueva)
+        // Pastillas de versión: 4 a la vista (la primera es la más nueva) y flechas para ver las anteriores
+        const int visibles = 4, anchoP = 66, flecha = 28;
+        int total = Novedades.Versiones.Length;
+        NotasDesde = Math.Max(0, Math.Min(NotasDesde, Math.Max(0, total - visibles)));
+        int nVis = Math.Min(visibles, total);
         int xb = r.Right - 20;
-        for (int i = Novedades.Versiones.Length - 1; i >= 0; i--)
+        bool hayFlechas = total > visibles;
+        if (hayFlechas)
         {
-            var bt = new Rectangle(xb - 70, r.Y + 12, 70, 28);
+            var der = new Rectangle(xb - flecha, r.Y + 12, flecha, 28); xb = der.X - 6;
+            Flecha(g, der, "›", NotasDesde + visibles < total, () => { NotasDesde++; if (AlCambiar != null) AlCambiar(); });
+        }
+        for (int j = nVis - 1; j >= 0; j--)
+        {
+            int i = NotasDesde + j;
+            var bt = new Rectangle(xb - anchoP, r.Y + 12, anchoP, 28);
             xb = bt.X - 6;
             bool sel = VersionNotas == i, hov = bt.Contains(Mouse);
             using (var path = Dibujo.Redondeado(bt, 14))
@@ -2469,6 +2493,11 @@ class Interfaz
             Texto(g, Novedades.Versiones[i], FSub, sel ? Color.White : CTexto, bt, true);
             int ii = i;
             Zonas.Add(new KeyValuePair<Rectangle, Action>(bt, () => { VersionNotas = ii; if (AlCambiar != null) AlCambiar(); }));
+        }
+        if (hayFlechas)
+        {
+            var izq = new Rectangle(xb - flecha, r.Y + 12, flecha, 28);
+            Flecha(g, izq, "‹", NotasDesde > 0, () => { NotasDesde--; if (AlCambiar != null) AlCambiar(); });
         }
         int v = Math.Max(0, Math.Min(VersionNotas, Novedades.Notas.Length - 1));
         string sub = Novedades.Versiones[v] == Actualizador.Version ? "Versión " + Novedades.Versiones[v] + " (la que tenés instalada)" : "Versión " + Novedades.Versiones[v];
@@ -3521,7 +3550,7 @@ class Ventana : Form
 
     public void MostrarNovedades()
     {
-        ui.Categoria = Cat.Config; ui.PestanaConfig = 5; ui.VersionNotas = 0;
+        ui.Categoria = Cat.Config; ui.PestanaConfig = 5; ui.VersionNotas = 0; ui.NotasDesde = 0;
         AjustarAlto(); ui.Mouse = new Point(-1, -1); Invalidate();
     }
 
@@ -5562,7 +5591,8 @@ static class Novedades
     {
         new[] {
             "Arreglado: al minimizar y volver a abrir, la ventana aparecía corrida.",
-            "Si la ventana queda en parte fuera de la pantalla, vuelve sola adentro."
+            "Si la ventana queda en parte fuera de la pantalla, vuelve sola adentro.",
+            "Novedades muestra 4 versiones a la vez, con flechas para ver las anteriores."
         },
         new[] {
             "Si el control se desconecta, queda en la lista en gris y dice Desconectado.",
