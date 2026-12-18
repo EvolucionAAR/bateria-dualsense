@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("2.9.1.0")]
+[assembly: System.Reflection.AssemblyVersion("2.9.2.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -114,6 +114,8 @@ class Dispositivo
     public bool EsDualSense;
     public string Restante;        // "Quedan ~3 h"
     public string Direccion;       // dirección Bluetooth (12 letras/números) si se conoce
+    public bool Desconectado;      // control conocido que no está conectado (se muestra en gris)
+    public DateTime Visto;         // última vez que se vio conectado
 }
 
 class AppBandeja : ApplicationContext
@@ -431,11 +433,12 @@ class AppBandeja : ApplicationContext
     {
         if (op == 0) { Buscar(d.Clave); return; }
         if (op == 1) { ApagarControl(d.Clave); return; }
+        if (op == 5) { Conocidos.Olvidar(d.Clave); if (ventana != null && !ventana.IsDisposed) ventana.PonerDatos(Conocidos.ConFantasmas(ultimos)); return; }
         if (op != 3 && op != 4) return;
         string dir = d.Direccion, nombre = d.Nombre;
         Task.Factory.StartNew(() =>
         {
-            try { return op == 3 ? RadioBT.Desconectar(dir) : RadioBT.Quitar(dir); }
+            try { bool ok = op == 3 ? RadioBT.Desconectar(dir) : RadioBT.Quitar(dir); if (ok && op == 4) Conocidos.Olvidar(dir); return ok; }
             catch (Exception ex) { Registro.Error(op == 3 ? "Desconectar" : "Quitar de Bluetooth", ex); return false; }
         }).ContinueWith(t =>
         {
@@ -667,7 +670,7 @@ class AppBandeja : ApplicationContext
         if (ventana == null || ventana.IsDisposed)
         {
             ventana = new Ventana(this);
-            ventana.PonerDatos(ultimos);
+            ventana.PonerDatos(Conocidos.ConFantasmas(ultimos));
             ventana.FormClosed += (s, e) =>
             {
                 ventana = null;
@@ -768,6 +771,7 @@ class AppBandeja : ApplicationContext
             Historial.Registrar(e.Clave, e.Porcentaje, e.Lleno ? 2 : e.Cargando ? 1 : 0);
             Cargas.Registrar(e.Clave, true, e.Cargando, e.Lleno, e.Porcentaje, e.Bluetooth ? "Bluetooth" : (e.Puerto ?? "Cable USB"));
             s.Ruta = e.Ruta; s.Bluetooth = e.Bluetooth; s.Porcentaje = e.Porcentaje; s.Cargando = e.Cargando || e.Lleno;
+            try { Conocidos.Visto(e.Clave, e.Nombre, e.Porcentaje); } catch (Exception ex) { Registro.Error("Controles conocidos", ex); }
 
             // ¿Se está usando? (cambiaron palancas o botones desde la lectura anterior)
             if (HuboMovimiento(s.UltimaEntrada, e.Entrada)) { s.UltimaActividad = DateTime.Now; algunoActivo = true; ultimaActividadGlobal = DateTime.Now; }
@@ -829,7 +833,7 @@ class AppBandeja : ApplicationContext
         ultimos = lista;
         try { RevisarModoMicrofono(); } catch (Exception ex) { Registro.Error("Lectores", ex); }
         if (cartel != null && !cartel.IsDisposed) cartel.Actualizar(lista);
-        if (ventana != null && !ventana.IsDisposed) ventana.PonerDatos(lista);
+        if (ventana != null && !ventana.IsDisposed) ventana.PonerDatos(Conocidos.ConFantasmas(lista));
         else { try { EmptyWorkingSet(GetCurrentProcess()); } catch { } }
     }
 
@@ -1557,6 +1561,91 @@ if ($accion -ne 'VER') { Await ($bt.SetStateAsync($accion)) ([Windows.Devices.Ra
         return BluetoothRemoveDevice(ref d) == 0;
     }
 }
+
+// ---- Controles conocidos: se muestran en gris ("fantasma") cuando están desconectados ----
+static class Conocidos
+{
+    public class Dato { public string Clave, Nombre; public int Porcentaje; public DateTime Visto; }
+    const string Clave = @"Software\BateriaDualSense";
+    static Dictionary<string, Dato> datos;
+    static DateTime ultimoGuardado = DateTime.MinValue;
+
+    static void Cargar()
+    {
+        if (datos != null) return;
+        datos = new Dictionary<string, Dato>();
+        try
+        {
+            using (var k = Registry.CurrentUser.OpenSubKey(Clave))
+            {
+                string s = k == null ? null : k.GetValue("Conocidos") as string;
+                if (string.IsNullOrEmpty(s)) return;
+                foreach (var item in s.Split(new[] { ';' }, StringSplitOptions.RemoveEmptyEntries))
+                {
+                    var p = item.Split(new[] { '|' });
+                    if (p.Length < 4 || !RadioBT.EsDireccion(p[0])) continue;
+                    int porc; long t;
+                    int.TryParse(p[2], out porc); long.TryParse(p[3], out t);
+                    datos[p[0]] = new Dato { Clave = p[0], Nombre = p[1], Porcentaje = porc, Visto = t > 0 ? new DateTime(t) : DateTime.Now };
+                }
+            }
+        }
+        catch (Exception ex) { Registro.Error("Leer controles conocidos", ex); }
+    }
+
+    static void Guardar()
+    {
+        try
+        {
+            var sb = new StringBuilder();
+            foreach (var d in datos.Values) sb.Append(d.Clave).Append('|').Append(d.Nombre.Replace("|", "").Replace(";", "")).Append('|').Append(d.Porcentaje).Append('|').Append(d.Visto.Ticks).Append(';');
+            using (var k = Registry.CurrentUser.CreateSubKey(Clave)) k.SetValue("Conocidos", sb.ToString());
+            ultimoGuardado = DateTime.Now;
+        }
+        catch (Exception ex) { Registro.Error("Guardar controles conocidos", ex); }
+    }
+
+    // Se llama con cada control conectado; guarda como mucho cada 60 s (o al instante si es nuevo o cambió el %)
+    public static void Visto(string clave, string nombre, int porcentaje)
+    {
+        if (!RadioBT.EsDireccion(clave)) return;
+        Cargar();
+        Dato d; bool cambio = false;
+        if (!datos.TryGetValue(clave, out d)) { d = new Dato { Clave = clave }; datos[clave] = d; cambio = true; }
+        if (d.Nombre != nombre || d.Porcentaje != porcentaje) cambio = true;
+        d.Nombre = nombre; d.Porcentaje = porcentaje; d.Visto = DateTime.Now;
+        if (cambio || (DateTime.Now - ultimoGuardado).TotalSeconds > 60) Guardar();
+    }
+
+    public static void Olvidar(string clave) { Cargar(); if (datos.Remove(clave)) Guardar(); }
+
+    // La lista conectada + los controles conocidos que no están conectados
+    public static List<Dispositivo> ConFantasmas(List<Dispositivo> conectados)
+    {
+        Cargar();
+        var lista = new List<Dispositivo>(conectados);
+        foreach (var d in datos.Values)
+        {
+            if (conectados.Exists(c => c.Clave == d.Clave || (c.EsDualSense && c.Nombre == d.Nombre))) continue;
+            lista.Add(new Dispositivo
+            {
+                Nombre = d.Nombre, Categoria = Cat.Controles, Conexion = "Desconectado", Porcentaje = d.Porcentaje,
+                Clave = d.Clave, Direccion = d.Clave, Desconectado = true, Visto = d.Visto
+            });
+        }
+        return lista;
+    }
+
+    public static string Hace(DateTime t)
+    {
+        var s = DateTime.Now - t;
+        if (s.TotalMinutes < 1) return "recién";
+        if (s.TotalMinutes < 60) return "hace " + (int)s.TotalMinutes + " min";
+        if (s.TotalHours < 24) return "hace " + (int)s.TotalHours + " h";
+        int dias = (int)s.TotalDays;
+        return dias == 1 ? "ayer" : "hace " + dias + " días";
+    }
+}
 // ---- Ventana principal (dibujada a mano: liviana y con estilo propio) ----
 class Interfaz
 {
@@ -1839,7 +1928,8 @@ class Interfaz
         var items = new List<KeyValuePair<string, int>>();   // texto, opción (-1 separador)
         bool bt = d.EsDualSense ? (EsBluetooth != null && EsBluetooth(d.Clave)) : true;
         bool tieneDir = RadioBT.EsDireccion(d.Direccion);
-        if (d.EsDualSense)
+        if (d.Desconectado) items.Add(new KeyValuePair<string, int>("Quitar de la lista", 5));
+        else if (d.EsDualSense)
         {
             items.Add(new KeyValuePair<string, int>("Buscar el control", 0));
             items.Add(new KeyValuePair<string, int>(bt ? "Apagar el control" : "Apagar (solo por Bluetooth)", bt ? 1 : 101));
@@ -1894,7 +1984,7 @@ class Interfaz
                 var ri = new Rectangle(rm.X + 6, yy, rm.Width - 12, altoItem);
                 bool activo = it.Value < 100, hov = activo && ri.Contains(Mouse);
                 if (hov) using (var path = Dibujo.Redondeado(ri, 6)) using (var b = new SolidBrush(CHover)) g.FillPath(b, path);
-                string glifo = it.Value == 0 ? "\uE7F4" : it.Value == 1 || it.Value == 101 ? "\uE7E8" : it.Value == 2 ? "\uE946" : it.Value == 4 ? "\uE74D" : "\uE8CD";
+                string glifo = it.Value == 0 ? "\uE7F4" : it.Value == 1 || it.Value == 101 ? "\uE7E8" : it.Value == 2 ? "\uE946" : it.Value == 4 ? "\uE74D" : it.Value == 5 ? "\uE711" : "\uE8CD";
                 Color c = !activo ? CGris : it.Value == 4 ? CRojo : CTexto;
                 Texto(g, glifo, FIcoMenu, c, new Rectangle(ri.X + 10, ri.Y, 20, ri.Height), true);
                 Texto(g, it.Key, FMenu, c, new Rectangle(ri.X + 40, ri.Y, ri.Width - 46, ri.Height), false);
@@ -1952,7 +2042,8 @@ class Interfaz
 
     void Tarjeta(Graphics g, Dispositivo d, Rectangle r)
     {
-        bool anima = Animacion != 0 && d.Cargando && !d.Lleno;
+        bool fantasma = d.Desconectado;
+        bool anima = !fantasma && Animacion != 0 && d.Cargando && !d.Lleno;
         if (anima) ZonasAnimadas.Add(Rectangle.Inflate(r, 8, 8));
         bool clic = d.EsDualSense, hover = clic && r.Contains(Mouse);
         if (clic)
@@ -1975,7 +2066,7 @@ class Interfaz
         Image img = d.Nombre.StartsWith("DualSense") ? ImagenControl.Obtener() : null;
         using (var path = Dibujo.Redondeado(caja, 10))
         {
-            if (img != null && ImagenControl.EsFoto)
+            if (img != null && ImagenControl.EsFoto && !fantasma)
             {
                 // Fondo claro para que se vea bien un control oscuro
                 using (var lg = new LinearGradientBrush(caja, Color.FromArgb(222, 225, 232), Color.FromArgb(168, 173, 184), 90f)) g.FillPath(lg, path);
@@ -1988,7 +2079,19 @@ class Interfaz
             float esc = Math.Min(dst.Width / (float)img.Width, dst.Height / (float)img.Height);
             float w = img.Width * esc, h = img.Height * esc;
             var im = g.InterpolationMode; g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-            g.DrawImage(img, dst.X + (dst.Width - w) / 2, dst.Y + (dst.Height - h) / 2, w, h);
+            if (fantasma)
+            {
+                // En gris y medio transparente
+                var cm = new System.Drawing.Imaging.ColorMatrix(new[] {
+                    new[] { .3f, .3f, .3f, 0, 0 }, new[] { .59f, .59f, .59f, 0, 0 }, new[] { .11f, .11f, .11f, 0, 0 },
+                    new[] { 0, 0, 0, .45f, 0 }, new[] { 0, 0, 0, 0, 1f } });
+                using (var ia = new System.Drawing.Imaging.ImageAttributes())
+                {
+                    ia.SetColorMatrix(cm);
+                    g.DrawImage(img, new Rectangle((int)(dst.X + (dst.Width - w) / 2), (int)(dst.Y + (dst.Height - h) / 2), (int)w, (int)h), 0, 0, img.Width, img.Height, GraphicsUnit.Pixel, ia);
+                }
+            }
+            else g.DrawImage(img, dst.X + (dst.Width - w) / 2, dst.Y + (dst.Height - h) / 2, w, h);
             g.InterpolationMode = im;
         }
         else Texto(g, Glifos[d.Categoria], FIcoGrande, CTexto, caja, true);
@@ -2013,9 +2116,9 @@ class Interfaz
         // Columna derecha: porcentaje y barra
         const int anchoBarra = 180;
         int xb = bo.X - 18 - anchoBarra;
-        bool baja = !d.Cargando && !d.Lleno && d.Porcentaje < 20;
-        Color colPorc = baja ? CRojo : CTexto;
-        Color colBarra = baja ? CRojo : (d.Cargando || d.Lleno) ? CVerde : CAzul;
+        bool baja = !fantasma && !d.Cargando && !d.Lleno && d.Porcentaje < 20;
+        Color colPorc = fantasma ? CGris : baja ? CRojo : CTexto;
+        Color colBarra = fantasma ? Color.FromArgb(120, CGris) : baja ? CRojo : (d.Cargando || d.Lleno) ? CVerde : CAzul;
         string txtPorc = d.Porcentaje + "%";
         var rPorc = new RectangleF(xb, r.Y + 13, anchoBarra, 26);
         using (var sf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
@@ -2036,13 +2139,14 @@ class Interfaz
             if (anima && Usa(1)) Energia(g, path, rLleno);
         }
 
-        if (!string.IsNullOrEmpty(d.Restante))
-            Texto(g, d.Restante, FSub, CGris, new Rectangle(xb, r.Y + 61, anchoBarra, 18), false);
+        string bajo = fantasma ? "Última vez " + Conocidos.Hace(d.Visto) : d.Restante;
+        if (!string.IsNullOrEmpty(bajo))
+            Texto(g, bajo, FSub, CGris, new Rectangle(xb, r.Y + 61, anchoBarra, 18), false);
 
         // Nombre y detalle
         int xt = caja.Right + 16, anchoTexto = xb - xt - 30;
         string sub = Tipos[d.Categoria] + " · " + d.Conexion + (d.Lleno ? " · Carga completa" : d.Cargando ? " · Cargando" : "");
-        Texto(g, d.Nombre, FNombreGrande, CTexto, new Rectangle(xt, r.Y + 17, anchoTexto, 24), false);
+        Texto(g, d.Nombre, FNombreGrande, fantasma ? CGris : CTexto, new Rectangle(xt, r.Y + 17, anchoTexto, 24), false);
         Texto(g, sub, FSub, d.Cargando || d.Lleno ? CVerde : CGris, new Rectangle(xt, r.Y + 44, anchoTexto, 20), false);
     }
 
@@ -5264,7 +5368,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "2.9.1";
+    public const string Version = "2.9.2";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -5428,9 +5532,14 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Si el control se desconecta, queda en la lista en gris y dice Desconectado.",
+            "Muestra la última batería que tenía y cuándo se lo vio por última vez.",
+            "Desde su botón de opciones podés sacarlo de la lista."
+        },
         new[] {
             "Al actualizar, el programa se vuelve a abrir con la ventana a la vista.",
             "Esa ventana se abre directo en Novedades, para ver qué cambió."
