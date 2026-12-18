@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("2.8.0.0")]
+[assembly: System.Reflection.AssemblyVersion("2.8.1.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -512,6 +512,8 @@ class AppBandeja : ApplicationContext
         menu.Items.Add(itemPerfiles);
         menu.Opening += (s, e) =>
         {
+          try
+          {
             itemPerfiles.DropDownItems.Clear();
             var l = LeerPerfiles(); int act = LeerInt("PerfilActivo", -1);
             for (int i = 0; i < l.Count; i++) { int ii = i; itemPerfiles.DropDownItems.Add(new ToolStripMenuItem(l[i].Nombre, null, (s2, e2) => UsarPerfil(ii)) { Checked = i == act }); }
@@ -522,6 +524,8 @@ class AppBandeja : ApplicationContext
             for (int i = 0; i < 3; i++) { int ii = i; itemCargar.DropDownItems.Add(new ToolStripMenuItem(ops[i], null, (s2, e2) => GuardarInt("AlCargar", ii)) { Checked = ac == i }); }
             itemActualizar.Visible = Actualizador.Nueva != null;
             itemActualizar.Text = "Actualizar a la versión " + Actualizador.Nueva;
+          }
+          catch (Exception ex) { Registro.Error("Menú", ex); } // el menú se abre igual, con Salir siempre disponible
         };
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("Salir", null, (s, e) => Salir()));
@@ -545,7 +549,7 @@ class AppBandeja : ApplicationContext
         if (AtajoActivado()) escucha.ActivarAtajo(true);
 
         // Cada 2 segundos: ¿qué juego está adelante? (para la luz por juego y el recordatorio)
-        vigia.Tick += (s, e) => Vigilar();
+        vigia.Tick += (s, e) => { try { Vigilar(); } catch (Exception ex) { Registro.Error("Vigilar juego", ex); } };
         vigia.Start();
         microfono.Tick += (s, e) => RevisarMicrofono();
         RevisarModoMicrofono();
@@ -4915,7 +4919,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "2.8.0";
+    public const string Version = "2.8.1";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
