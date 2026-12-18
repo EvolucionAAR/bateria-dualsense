@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("2.9.2.0")]
+[assembly: System.Reflection.AssemblyVersion("2.9.3.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -3711,8 +3711,21 @@ class Ventana : Form
     }
 
     // Centrar en la pantalla donde está el mouse (la que estás usando)
+    // Si quedó (aunque sea en parte) fuera de la pantalla, la trae de vuelta adentro
+    void MantenerEnPantalla()
+    {
+        if (WindowState != FormWindowState.Normal) return;
+        var area = Screen.FromControl(this).WorkingArea;
+        int x = Math.Max(area.Left, Math.Min(Left, area.Right - Width));
+        int y = Math.Max(area.Top, Math.Min(Top, area.Bottom - Height));
+        if (x != Left || y != Top) Location = new Point(x, y);
+    }
+
+    FormWindowState estadoAnterior = FormWindowState.Normal;
+
     public void Centrar()
     {
+        if (WindowState == FormWindowState.Minimized) return;
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
         Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + Math.Max(0, (area.Height - Height) / 2));
     }
@@ -3821,7 +3834,17 @@ class Ventana : Form
         }
     }
 
-    protected override void OnResize(EventArgs e) { base.OnResize(e); RevisarAnimacion(); }
+    protected override void OnResize(EventArgs e)
+    {
+        base.OnResize(e);
+        RevisarAnimacion();
+        // Al volver de minimizada: ajustar el alto a lo que hay ahora y asegurarse de que se vea entera
+        if (estadoAnterior == FormWindowState.Minimized && WindowState == FormWindowState.Normal)
+        {
+            try { AjustarAlto(); MantenerEnPantalla(); } catch (Exception ex) { Registro.Error("Restaurar ventana", ex); }
+        }
+        estadoAnterior = WindowState;
+    }
     // ---- Tema claro / oscuro ----
     void AplicarTema()
     {
@@ -3854,6 +3877,8 @@ class Ventana : Form
     void AjustarAlto()
     {
         // La ventana crece si hay muchos dispositivos, así entra todo sin barra de desplazamiento
+        // Minimizada, Windows informa un tamaño de 0: no tocarla (si no, al restaurarla aparece corrida)
+        if (WindowState == FormWindowState.Minimized || !Visible) return;
         float e = Escala;
         int alto = Math.Max(470, ui.AltoNecesario());
         int max = (int)(Screen.FromControl(this).WorkingArea.Height * 0.9 / e);
@@ -5368,7 +5393,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "2.9.2";
+    public const string Version = "2.9.3";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -5532,9 +5557,13 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Arreglado: al minimizar y volver a abrir, la ventana aparecía corrida.",
+            "Si la ventana queda en parte fuera de la pantalla, vuelve sola adentro."
+        },
         new[] {
             "Si el control se desconecta, queda en la lista en gris y dice Desconectado.",
             "Muestra la última batería que tenía y cuándo se lo vio por última vez.",
