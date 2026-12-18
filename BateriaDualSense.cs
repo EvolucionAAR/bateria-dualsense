@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("2.8.1.0")]
+[assembly: System.Reflection.AssemblyVersion("2.9.0.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -105,6 +105,7 @@ class Dispositivo
     public string Clave, Ruta;     // solo DualSense
     public bool EsDualSense;
     public string Restante;        // "Quedan ~3 h"
+    public string Direccion;       // dirección Bluetooth (12 letras/números) si se conoce
 }
 
 class AppBandeja : ApplicationContext
@@ -417,6 +418,31 @@ class AppBandeja : ApplicationContext
 
     public void ReaplicarTodas() { foreach (var kv in new List<string>(seguimiento.Keys)) ReaplicarLuz(kv); }
 
+    // Opciones del menú de cada tarjeta
+    public void Operar(Dispositivo d, int op)
+    {
+        if (op == 0) { Buscar(d.Clave); return; }
+        if (op == 1) { ApagarControl(d.Clave); return; }
+        if (op != 3 && op != 4) return;
+        string dir = d.Direccion, nombre = d.Nombre;
+        Task.Factory.StartNew(() =>
+        {
+            try { return op == 3 ? RadioBT.Desconectar(dir) : RadioBT.Quitar(dir); }
+            catch (Exception ex) { Registro.Error(op == 3 ? "Desconectar" : "Quitar de Bluetooth", ex); return false; }
+        }).ContinueWith(t =>
+        {
+            try
+            {
+                if (op == 3) AvisoFlotante.Mostrar(t.Result ? "Se desconectó " + nombre : "No se pudo desconectar " + nombre,
+                    t.Result ? "Para usarlo de nuevo, encendelo." : "Probá desde el Bluetooth de Windows.", t.Result ? 3 : 1);
+                else AvisoFlotante.Mostrar(t.Result ? "Se quitó " + nombre : "No se pudo quitar " + nombre,
+                    t.Result ? "Para volver a usarlo, vinculalo desde Agregar dispositivo." : "Probá desde el Bluetooth de Windows.", t.Result ? 3 : 1);
+            }
+            catch { }
+            espera.Stop(); espera.Start();
+        }, hiloUI);
+    }
+
     public bool EsBluetooth(string clave) { Seguimiento s; return seguimiento.TryGetValue(clave, out s) && s.Conectado && s.Bluetooth; }
     CartelFijo cartel;
 
@@ -544,7 +570,7 @@ class AppBandeja : ApplicationContext
         // Reaccionar al instante cuando se enchufa o desenchufa algo
         escucha = new EscuchaDispositivos();
         espera.Tick += (s, e) => { espera.Stop(); Actualizar(); };
-        escucha.Cambio += () => { espera.Stop(); espera.Start(); };
+        escucha.Cambio += () => { espera.Stop(); espera.Start(); RadioBT.Consultar(); };
         escucha.Atajo += () => AlternarCartel();
         if (AtajoActivado()) escucha.ActivarAtajo(true);
 
@@ -760,6 +786,7 @@ class AppBandeja : ApplicationContext
             lista.Add(new Dispositivo
             {
                 Nombre = e.Nombre, Categoria = Cat.Controles, EsDualSense = true, Clave = e.Clave, Ruta = e.Ruta,
+                Direccion = RadioBT.EsDireccion(e.Clave) ? e.Clave : null,
                 Conexion = e.Bluetooth ? "Bluetooth" : (e.Puerto ?? "Cable USB"),
                 Porcentaje = e.Porcentaje, Cargando = e.Cargando, Lleno = e.Lleno,
                 Restante = Historial.Restante(e.Clave, e.Porcentaje, e.Cargando, e.Lleno)
@@ -1340,7 +1367,8 @@ static class Bluetooth
                 Nombre = nombre,
                 Porcentaje = n.Bateria,
                 Categoria = Categoria(nombre, clase),
-                Conexion = n.Id.ToUpperInvariant().StartsWith("BTHLE") ? "Bluetooth LE" : "Bluetooth"
+                Conexion = n.Id.ToUpperInvariant().StartsWith("BTHLE") ? "Bluetooth LE" : "Bluetooth",
+                Direccion = n.Direccion
             };
             Dispositivo ya;
             if (!porDireccion.TryGetValue(clave, out ya)) porDireccion[clave] = d;
@@ -1413,6 +1441,113 @@ static class Bluetooth
 
     static bool Tiene(string s, params string[] p) { foreach (var x in p) if (s.Contains(x)) return true; return false; }
 }
+
+// ---- Bluetooth de la PC: saber si está encendido, encenderlo/apagarlo y quitar dispositivos ----
+static class RadioBT
+{
+    // -2 todavía no se sabe, -1 la PC no tiene Bluetooth, 0 apagado, 1 encendido
+    public static volatile int Estado = -2;
+    public static volatile bool Cambiando;
+    public static event Action Cambio;
+    static int consultando;
+    static DateTime ultimaConsulta = DateTime.MinValue;
+
+    // Es la misma forma que usa Windows en Configuración (Windows.Devices.Radios), vía PowerShell oculto
+    const string Script = @"
+$ErrorActionPreference = 'Stop'
+try {
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$asTaskGeneric = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+Function Await($t, $tipo) { $a = $asTaskGeneric.MakeGenericMethod($tipo); $n = $a.Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }
+[Windows.Devices.Radios.Radio,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioAccessStatus,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+[Windows.Devices.Radios.RadioState,Windows.System.Devices,ContentType=WindowsRuntime] | Out-Null
+Await ([Windows.Devices.Radios.Radio]::RequestAccessAsync()) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null
+$radios = Await ([Windows.Devices.Radios.Radio]::GetRadiosAsync()) ([System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]])
+$bt = $radios | ? { $_.Kind -eq 'Bluetooth' } | Select-Object -First 1
+if ($bt -eq $null) { 'NINGUNO'; exit }
+$accion = '##ACCION##'
+if ($accion -ne 'VER') { Await ($bt.SetStateAsync($accion)) ([Windows.Devices.Radios.RadioAccessStatus]) | Out-Null; Start-Sleep -Milliseconds 400 }
+'ESTADO=' + $bt.State
+} catch { 'ERROR ' + $_ }
+";
+
+    static string Ejecutar(string accion)
+    {
+        string s = Script.Replace("##ACCION##", accion);
+        string cod = Convert.ToBase64String(Encoding.Unicode.GetBytes(s));
+        var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + cod)
+        {
+            CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true,
+            WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+        };
+        using (var p = System.Diagnostics.Process.Start(psi))
+        {
+            var salida = p.StandardOutput.ReadToEndAsync();
+            if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } return "ERROR tiempo agotado"; }
+            return salida.Result ?? "";
+        }
+    }
+
+    static void Interpretar(string r)
+    {
+        if (r.Contains("NINGUNO")) Estado = -1;
+        else if (r.Contains("ESTADO=On")) Estado = 1;
+        else if (r.Contains("ESTADO=")) Estado = 0;   // Off o Disabled
+        else if (r.Contains("ERROR")) Registro.Error("Bluetooth de la PC", new Exception(r.Trim()));
+    }
+
+    static void Avisar() { var c = Cambio; if (c != null) try { c(); } catch { } }
+
+    // Pregunta el estado en segundo plano (como mucho una vez cada 3 s)
+    public static void Consultar()
+    {
+        if (Cambiando || (DateTime.Now - ultimaConsulta).TotalSeconds < 3) return;
+        if (Interlocked.Exchange(ref consultando, 1) == 1) return;
+        ultimaConsulta = DateTime.Now;
+        new Thread(() =>
+        {
+            try { int antes = Estado; Interpretar(Ejecutar("VER")); if (Estado != antes) Avisar(); }
+            catch (Exception ex) { Registro.Error("Bluetooth de la PC", ex); }
+            finally { Interlocked.Exchange(ref consultando, 0); }
+        }) { IsBackground = true }.Start();
+    }
+
+    public static void Poner(bool encender)
+    {
+        if (Cambiando || Estado < 0) return;
+        Cambiando = true;
+        Estado = encender ? 1 : 0;   // se ve al instante; si falla, vuelve a como estaba
+        Avisar();
+        new Thread(() =>
+        {
+            try { Interpretar(Ejecutar(encender ? "On" : "Off")); }
+            catch (Exception ex) { Registro.Error("Bluetooth de la PC", ex); }
+            finally { Cambiando = false; ultimaConsulta = DateTime.Now; Avisar(); }
+        }) { IsBackground = true }.Start();
+    }
+
+    // ---- Dispositivos ----
+    [DllImport("bthprops.cpl", SetLastError = true)] static extern int BluetoothRemoveDevice(ref ulong direccion);
+
+    public static bool EsDireccion(string s)
+    {
+        if (s == null || s.Length != 12) return false;
+        foreach (char c in s) if (!Uri.IsHexDigit(c)) return false;
+        return true;
+    }
+
+    // Corta la conexión (en el DualSense eso lo apaga)
+    public static bool Desconectar(string direccion) { return EsDireccion(direccion) && DualSense.Apagar(direccion); }
+
+    // Lo olvida: para volver a usarlo por Bluetooth hay que vincularlo de nuevo
+    public static bool Quitar(string direccion)
+    {
+        if (!EsDireccion(direccion)) return false;
+        ulong d = Convert.ToUInt64(direccion, 16);
+        return BluetoothRemoveDevice(ref d) == 0;
+    }
+}
 // ---- Ventana principal (dibujada a mano: liviana y con estilo propio) ----
 class Interfaz
 {
@@ -1431,6 +1566,11 @@ class Interfaz
     public Action AlGatillos, AlGuardarCopia, AlRestaurarCopia, AlCambioLuzJuego, AlCambioGatilloJuego;
     public bool GatillosActivos;
     public Func<string, bool> EsBluetooth;
+    public Action<bool> AlCambiarBT;                 // encender / apagar el Bluetooth de la PC
+    public Action<Dispositivo, int> AlOpcion;        // 0 buscar, 1 apagar, 2 detalles, 3 desconectar, 4 quitar
+    public string MenuDe;                            // tarjeta con el menú de opciones abierto
+    public bool MenuConfirmar;                       // el menú muestra "¿Quitar...?"
+    static string ClaveMenu(Dispositivo d) { return d.Clave ?? d.Direccion ?? d.Nombre; }
     public int PestanaConfig;                     // 0 General, 1 Avisos, 2 Apariencia, 3 Atajos, 4 Perfiles, 5 Datos
     public int PerfilEditando = -1;
     public DateTime ConfirmarBorrado = DateTime.MinValue; public int PerfilABorrar = -1;
@@ -1466,6 +1606,7 @@ class Interfaz
         new[] { "Perfiles", "4", "perfil competitivo combinaciones" },
         new[] { "Copia de seguridad", "5", "backup guardar restaurar datos" },
         new[] { "Actualizaciones", "5", "version nueva actualizar" },
+        new[] { "Novedades", "5", "notas version cambios nuevo patch" },
     };
     static readonly string[] NombresPestanas = { "General", "Avisos", "Apariencia", "Atajos", "Perfiles", "Datos" };
 
@@ -1574,7 +1715,7 @@ class Interfaz
         if (Categoria == Cat.Config && Busqueda.Length > 0) return Arriba + 56 + Math.Max(1, Math.Min(8, Resultados().Count)) * 46 + 24;
         if (Categoria == Cat.Config)
         {
-            int[] altos = { 160 + 10 + 88 + 10 + 88 + 10 + AltoFila, 64 + 6 * 36 + 10 + 46 + 44, AltoApariencia, 64 + 72 + 8 * 34 + 14, AltoPerfiles(), 96 + 10 + 96 };
+            int[] altos = { 160 + 10 + 88 + 10 + 88 + 10 + AltoFila, 64 + 6 * 36 + 10 + 46 + 44, AltoApariencia, 64 + 72 + 8 * 34 + 14, AltoPerfiles(), 96 + 10 + 96 + 10 + AltoNovedades() };
             return Arriba + 48 + altos[PestanaConfig] + 24;
         }
         if (Categoria == Cat.Juegos)
@@ -1614,7 +1755,7 @@ class Interfaz
         int x0 = AnchoMenu + 28, ancho = W - x0 - 28;
         var det = DispositivoDetalle();
         string titulo = Categoria == Cat.Detalle && det != null ? det.Nombre : Titulos[Categoria];
-        Texto(g, titulo, FTitulo, CTexto, new Rectangle(x0, 18, ancho - (Categoria == Cat.Detalle ? 380 : Categoria == Cat.Config ? 260 : 220), 38), false);
+        Texto(g, titulo, FTitulo, CTexto, new Rectangle(x0, 18, ancho - (Categoria == Cat.Detalle ? 380 : Categoria == Cat.Config ? 260 : Categoria == Cat.Agregar ? 316 : Categoria <= Cat.Otros ? 290 : 220), 38), false);
 
         if (Categoria == Cat.Config) { PintarConfig(g, x0, ancho); return; }
         if (Categoria == Cat.Detalle) { PintarDetalle(g, x0, ancho, det); return; }
@@ -1626,8 +1767,9 @@ class Interfaz
         if (Categoria == Cat.Agregar) { PintarAgregar(g, x0, ancho); return; }
 
         // Botón de arriba a la derecha, como en la referencia
-        Boton(g, new Rectangle(x0 + ancho - 200, 22, 200, 34), "+  Agregar dispositivo", false, true,
+        Boton(g, new Rectangle(x0 + ancho - 112, 22, 112, 34), "+  Agregar", false, true,
             () => { Categoria = Cat.Agregar; if (AlCambiar != null) AlCambiar(); });
+        PildoraBT(g, new Rectangle(x0 + ancho - 112 - 10 - AnchoPildora, 22, AnchoPildora, 34));
 
         var lista = Visibles();
         if (lista.Count == 0)
@@ -1641,7 +1783,130 @@ class Interfaz
             return;
         }
         y = Arriba;
-        foreach (var d in lista) { Tarjeta(g, d, new Rectangle(x0, y, ancho, AltoTarjeta)); y += AltoTarjeta + Separacion; }
+        Rectangle botonMenu = Rectangle.Empty; Dispositivo dm = null;
+        foreach (var d in lista)
+        {
+            var rt = new Rectangle(x0, y, ancho, AltoTarjeta);
+            Tarjeta(g, d, rt);
+            if (MenuDe != null && ClaveMenu(d) == MenuDe) { dm = d; botonMenu = BotonOpciones(rt); }
+            y += AltoTarjeta + Separacion;
+        }
+        if (MenuDe != null && dm == null) { MenuDe = null; MenuConfirmar = false; }   // el dispositivo ya no está
+        if (dm != null) MenuOpciones(g, dm, botonMenu, H);
+    }
+
+    const int AnchoPildora = 156;
+
+    static Rectangle BotonOpciones(Rectangle tarjeta) { return new Rectangle(tarjeta.Right - 14 - 34, tarjeta.Y + (tarjeta.Height - 34) / 2, 34, 34); }
+
+    // Bluetooth de la PC: estado + interruptor, arriba a la derecha
+    void PildoraBT(Graphics g, Rectangle r)
+    {
+        int est = RadioBT.Estado; bool cambiando = RadioBT.Cambiando;
+        bool usable = est >= 0 && !cambiando;
+        bool hover = usable && r.Contains(Mouse);
+        using (var path = Dibujo.Redondeado(r, 6))
+        {
+            using (var b = new SolidBrush(hover ? CSel : CTarjeta)) g.FillPath(b, path);
+            using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+        }
+        bool on = est == 1;
+        Color col = on ? CAzul : CGris;
+        Texto(g, "\uE702", FIcoMenu, col, new Rectangle(r.X + 9, r.Y, 18, r.Height), true);
+        string txt = est == -1 ? "Sin Bluetooth" : est == -2 ? "Bluetooth" : cambiando ? (on ? "Encendiendo..." : "Apagando...") : on ? "Encendido" : "Apagado";
+        Texto(g, txt, FMenu, est < 0 ? CGris : CTexto, new Rectangle(r.X + 32, r.Y, r.Width - 32 - 52, r.Height), false);
+        if (est != -1)
+        {
+            var sw = new RectangleF(r.Right - 10 - 40, r.Y + (r.Height - 22) / 2f, 40, 22);
+            if (usable) Interruptor(g, sw, on);
+            else using (var path = Dibujo.Redondeado(sw, 11)) using (var p = new Pen(Color.FromArgb(90, CGris), 1.5f)) g.DrawPath(p, path);
+        }
+        if (usable) Zonas.Add(new KeyValuePair<Rectangle, Action>(r, () => { if (AlCambiarBT != null) AlCambiarBT(!on); }));
+    }
+
+    // Menú de opciones de una tarjeta (dibujado por la app, sin carteles de Windows)
+    void MenuOpciones(Graphics g, Dispositivo d, Rectangle boton, int H)
+    {
+        var items = new List<KeyValuePair<string, int>>();   // texto, opción (-1 separador)
+        bool bt = d.EsDualSense ? (EsBluetooth != null && EsBluetooth(d.Clave)) : true;
+        bool tieneDir = RadioBT.EsDireccion(d.Direccion);
+        if (d.EsDualSense)
+        {
+            items.Add(new KeyValuePair<string, int>("Buscar el control", 0));
+            items.Add(new KeyValuePair<string, int>(bt ? "Apagar el control" : "Apagar (solo por Bluetooth)", bt ? 1 : 101));
+            items.Add(new KeyValuePair<string, int>("Ver detalles", 2));
+        }
+        else items.Add(new KeyValuePair<string, int>("Desconectar", tieneDir ? 3 : 103));
+        if (tieneDir) { items.Add(new KeyValuePair<string, int>("", -1)); items.Add(new KeyValuePair<string, int>("Quitar de Bluetooth", 4)); }
+
+        const int anchoM = 250, altoItem = 36;
+        int alto = MenuConfirmar ? 132 : 12 + items.Sum(it => it.Value == -1 ? 9 : altoItem);
+        int x = boton.Right - anchoM, y = boton.Bottom + 6;
+        if (y + alto > H - 8) y = Math.Max(8, boton.Y - 6 - alto);
+        var rm = new Rectangle(x, y, anchoM, alto);
+
+        // Sombra y fondo
+        using (var path = Dibujo.Redondeado(new Rectangle(rm.X + 2, rm.Y + 4, rm.Width, rm.Height), 10))
+        using (var b = new SolidBrush(Color.FromArgb(Claro ? 40 : 90, 0, 0, 0))) g.FillPath(b, path);
+        using (var path = Dibujo.Redondeado(rm, 10))
+        {
+            using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
+            using (var p = new Pen(CBordeHover)) g.DrawPath(p, path);
+        }
+
+        var nuevas = new List<KeyValuePair<Rectangle, Action>>();
+        if (MenuConfirmar)
+        {
+            Texto(g, "¿Quitar " + d.Nombre + "?", FNombre, CTexto, new Rectangle(rm.X + 16, rm.Y + 12, rm.Width - 32, 22), false);
+            using (var b = new SolidBrush(CGris))
+                g.DrawString("Para volver a usarlo por Bluetooth vas a tener que vincularlo de nuevo.", FSub, b, new RectangleF(rm.X + 16, rm.Y + 38, rm.Width - 32, 40));
+            var bc = new Rectangle(rm.X + 16, rm.Bottom - 46, (rm.Width - 40) / 2, 32);
+            var bq = new Rectangle(bc.Right + 8, bc.Y, bc.Width, 32);
+            int antes = Zonas.Count;
+            Boton(g, bc, "Cancelar", false, true, () => { MenuConfirmar = false; if (AlCambiar != null) AlCambiar(); });
+            bool hq = bq.Contains(Mouse);
+            using (var path = Dibujo.Redondeado(bq, 6)) using (var b = new SolidBrush(hq ? Color.FromArgb(255, 110, 110) : CRojo)) g.FillPath(b, path);
+            Texto(g, "Quitar", FBoton, Color.White, bq, true);
+            var dq = d;
+            Zonas.RemoveRange(antes, Zonas.Count - antes);
+            nuevas.Add(new KeyValuePair<Rectangle, Action>(bc, () => { MenuConfirmar = false; if (AlCambiar != null) AlCambiar(); }));
+            nuevas.Add(new KeyValuePair<Rectangle, Action>(bq, () => { MenuDe = null; MenuConfirmar = false; if (AlOpcion != null) AlOpcion(dq, 4); }));
+        }
+        else
+        {
+            int yy = rm.Y + 6;
+            foreach (var it in items)
+            {
+                if (it.Value == -1)
+                {
+                    using (var p = new Pen(CBorde)) g.DrawLine(p, rm.X + 12, yy + 4, rm.Right - 12, yy + 4);
+                    yy += 9; continue;
+                }
+                var ri = new Rectangle(rm.X + 6, yy, rm.Width - 12, altoItem);
+                bool activo = it.Value < 100, hov = activo && ri.Contains(Mouse);
+                if (hov) using (var path = Dibujo.Redondeado(ri, 6)) using (var b = new SolidBrush(CHover)) g.FillPath(b, path);
+                string glifo = it.Value == 0 ? "\uE7F4" : it.Value == 1 || it.Value == 101 ? "\uE7E8" : it.Value == 2 ? "\uE946" : it.Value == 4 ? "\uE74D" : "\uE8CD";
+                Color c = !activo ? CGris : it.Value == 4 ? CRojo : CTexto;
+                Texto(g, glifo, FIcoMenu, c, new Rectangle(ri.X + 10, ri.Y, 20, ri.Height), true);
+                Texto(g, it.Key, FMenu, c, new Rectangle(ri.X + 40, ri.Y, ri.Width - 46, ri.Height), false);
+                if (activo)
+                {
+                    int op = it.Value; var dd = d;
+                    nuevas.Add(new KeyValuePair<Rectangle, Action>(ri, () =>
+                    {
+                        if (op == 4) { MenuConfirmar = true; if (AlCambiar != null) AlCambiar(); return; }
+                        MenuDe = null;
+                        if (AlOpcion != null) AlOpcion(dd, op);
+                        if (AlCambiar != null) AlCambiar();
+                    }));
+                }
+                yy += altoItem;
+            }
+        }
+        // Con el menú abierto: sus opciones primero; un clic en cualquier otro lado solo lo cierra
+        nuevas.Add(new KeyValuePair<Rectangle, Action>(rm, null));
+        nuevas.Add(new KeyValuePair<Rectangle, Action>(new Rectangle(0, 0, 10000, 10000), () => { MenuDe = null; MenuConfirmar = false; if (AlCambiar != null) AlCambiar(); }));
+        Zonas.InsertRange(0, nuevas);
     }
 
     void ItemMenu(Graphics g, int c, int y)
@@ -1719,9 +1984,26 @@ class Interfaz
         }
         else Texto(g, Glifos[d.Categoria], FIcoGrande, CTexto, caja, true);
 
+        // Botón de opciones (⋯) a la derecha de todo
+        var bo = BotonOpciones(r);
+        bool abierto = MenuDe == ClaveMenu(d), sobreBo = bo.Contains(Mouse);
+        using (var path = Dibujo.Redondeado(bo, 8))
+        {
+            if (abierto || sobreBo) using (var b = new SolidBrush(abierto ? CSel : CHover)) g.FillPath(b, path);
+            using (var p = new Pen(abierto || sobreBo ? CBordeHover : CBorde)) g.DrawPath(p, path);
+        }
+        Texto(g, "\uE712", FIcoMenu, CTexto, bo, true);
+        var dmn = d;
+        Zonas.Insert(0, new KeyValuePair<Rectangle, Action>(bo, () =>
+        {
+            string k = ClaveMenu(dmn);
+            MenuDe = MenuDe == k ? null : k; MenuConfirmar = false;
+            if (AlCambiar != null) AlCambiar();
+        }));
+
         // Columna derecha: porcentaje y barra
         const int anchoBarra = 180;
-        int xb = r.Right - 22 - anchoBarra;
+        int xb = bo.X - 18 - anchoBarra;
         bool baja = !d.Cargando && !d.Lleno && d.Porcentaje < 20;
         Color colPorc = baja ? CRojo : CTexto;
         Color colBarra = baja ? CRojo : (d.Cargando || d.Lleno) ? CVerde : CAzul;
@@ -2046,6 +2328,44 @@ class Interfaz
             bool hayNueva = Actualizador.Nueva != null;
             Boton(g, new Rectangle(ru.Right - 20 - 110, ru.Y + 18, 110, 34), "Actualizar", true, hayNueva && !Actualizador.Descargando, AlActualizar);
             Boton(g, new Rectangle(ru.Right - 20 - 110 - 8 - 110, ru.Y + 18, 110, 34), "Buscar", false, !Actualizador.Buscando, AlBuscarActualizacion);
+
+            PintarNovedades(g, new Rectangle(x0, ru.Bottom + 10, ancho, AltoNovedades()));
+        }
+    }
+
+    public int VersionNotas;   // qué versión se está mirando en Novedades
+    static int AltoNovedades() { int m = 0; foreach (var n in Novedades.Notas) m = Math.Max(m, n.Length); return 62 + m * 26 + 12; }
+
+    void PintarNovedades(Graphics g, Rectangle r)
+    {
+        Panel(g, r);
+        Texto(g, "Novedades", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 200, 22), false);
+        MarcarSi(g, Rectangle.Inflate(r, -6, -2), "Novedades");
+        // Una pastilla por versión, a la derecha (la primera es la más nueva)
+        int xb = r.Right - 20;
+        for (int i = Novedades.Versiones.Length - 1; i >= 0; i--)
+        {
+            var bt = new Rectangle(xb - 70, r.Y + 12, 70, 28);
+            xb = bt.X - 6;
+            bool sel = VersionNotas == i, hov = bt.Contains(Mouse);
+            using (var path = Dibujo.Redondeado(bt, 14))
+            {
+                using (var b = new SolidBrush(sel ? CAzul : hov ? CSel : CCaja)) g.FillPath(b, path);
+                if (!sel) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, Novedades.Versiones[i], FSub, sel ? Color.White : CTexto, bt, true);
+            int ii = i;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(bt, () => { VersionNotas = ii; if (AlCambiar != null) AlCambiar(); }));
+        }
+        int v = Math.Max(0, Math.Min(VersionNotas, Novedades.Notas.Length - 1));
+        string sub = Novedades.Versiones[v] == Actualizador.Version ? "Versión " + Novedades.Versiones[v] + " (la que tenés instalada)" : "Versión " + Novedades.Versiones[v];
+        Texto(g, sub, FSub, CGris, new Rectangle(r.X + 20, r.Y + 38, r.Width - 40, 20), false);
+        int y = r.Y + 66;
+        foreach (var linea in Novedades.Notas[v])
+        {
+            using (var b = new SolidBrush(CAzul)) g.FillEllipse(b, r.X + 24, y + 9, 6, 6);
+            Texto(g, linea, FMenu, CTexto, new Rectangle(r.X + 40, y, r.Width - 60, 24), false);
+            y += 26;
         }
     }
 
@@ -2995,7 +3315,8 @@ class Interfaz
 
     void PintarAgregar(Graphics g, int x0, int ancho)
     {
-        Boton(g, new Rectangle(x0 + ancho - 200, 22, 200, 34), "Bluetooth de Windows", false, true, AlAbrirBT);
+        Boton(g, new Rectangle(x0 + ancho - 140, 22, 140, 34), "Abrir en Windows", false, true, AlAbrirBT);
+        PildoraBT(g, new Rectangle(x0 + ancho - 140 - 10 - AnchoPildora, 22, AnchoPildora, 34));
 
         // Instrucciones + botón Buscar
         int y = Arriba, altoInfo = 96;
@@ -3148,6 +3469,15 @@ class Ventana : Form
         };
         ui.EsBluetooth = clave => app.EsBluetooth(clave);
         ui.AlBuscarControl = clave => app.Buscar(clave);
+        ui.AlCambiarBT = encender => RadioBT.Poner(encender);
+        ui.AlOpcion = (d, op) =>
+        {
+            if (op == 2) { ui.ClaveDetalle = d.Clave; ui.Categoria = Cat.Detalle; AjustarAlto(); Invalidate(); return; }
+            app.Operar(d, op);
+        };
+        RadioBT.Cambio += () => { try { if (IsHandleCreated && !IsDisposed) BeginInvoke((Action)Invalidate); } catch { } };
+        VisibleChanged += (s, e) => { if (Visible) RadioBT.Consultar(); };
+        Activated += (s, e) => RadioBT.Consultar();
         ui.AlApagarControl = clave => { app.ApagarControl(clave); ui.Categoria = Cat.Todos; AjustarAlto(); Invalidate(); };
         ui.AlCambiarAjuste = dato =>
         {
@@ -4919,7 +5249,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "2.8.1";
+    public const string Version = "2.9.0";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -4963,6 +5293,14 @@ static class Actualizador
                 Nueva = null; Estado = "Estás usando la última versión.";
                 return false;
             }
+        }
+        catch (WebException ex)
+        {
+            var r = ex.Response as HttpWebResponse;
+            Estado = r != null && r.StatusCode == HttpStatusCode.NotFound
+                ? "Todavía no hay versiones publicadas en internet."
+                : "No se pudo buscar (¿sin internet?).";
+            return false;
         }
         catch { Estado = "No se pudo buscar (¿sin internet?)."; return false; }
         finally { Buscando = false; }
@@ -5069,6 +5407,32 @@ static class Cargas
     }
 
     public static void Olvidar() { datos.Clear(); }
+}
+
+
+// ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
+static class Novedades
+{
+    public static readonly string[] Versiones = { "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[][] Notas =
+    {
+        new[] {
+            "Arriba se ve si el Bluetooth de la PC está encendido, con un interruptor.",
+            "Botón de opciones en cada tarjeta: buscar, apagar, ver detalles y quitar.",
+            "Antes de quitar un aparato de Bluetooth, la app te pide confirmación.",
+            "Nueva sección Novedades para ver qué trae cada versión.",
+            "Actualizaciones: avisa claro si todavía no hay versiones publicadas."
+        },
+        new[] {
+            "Arreglado: el joystick no aparecía ni por cable ni por Bluetooth.",
+            "Arreglado: el menú del clic derecho en el ícono no se abría."
+        },
+        new[] {
+            "Si una pantalla falla, ya no aparece una cruz roja: vuelve sola al inicio.",
+            "Registro de errores para encontrar los problemas más rápido.",
+            "Colores del ícono de la barra según la batería, a tu gusto."
+        }
+    };
 }
 // ---- Panel rápido: se abre con PS + Options encima de todo y se maneja con el control ----
 static class Parlantes
