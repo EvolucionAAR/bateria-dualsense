@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("2.9.4.0")]
+[assembly: System.Reflection.AssemblyVersion("2.9.5.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -100,7 +100,7 @@ class EstadoControl
 // Categorías y pantallas de la ventana
 static class Cat
 {
-    public const int Todos = 0, Controles = 1, Auriculares = 2, Teclados = 3, Mouse = 4, Otros = 5, Config = 6, Agregar = 7, Detalle = 8, Prueba = 9, Juegos = 10, Botones = 11, Cargas = 12, Alcance = 13;
+    public const int Todos = 0, Controles = 1, Auriculares = 2, Teclados = 3, Mouse = 4, Otros = 5, Config = 6, Agregar = 7, Detalle = 8, Prueba = 9, Juegos = 10, Botones = 11, Cargas = 12, Alcance = 13, Cartel = 14;
 }
 
 class Dispositivo
@@ -179,6 +179,7 @@ class AppBandeja : ApplicationContext
 
     // ---- Pausa para descansar: aviso tras muchas horas seguidas jugando ----
     DateTime inicioSesion = DateTime.MinValue, ultimaActividadGlobal = DateTime.MinValue;
+    public static DateTime ProximaPausa = DateTime.MinValue;   // para mostrarlo en la batería sobre el juego
     int pausasAvisadas;
 
     void RevisarPausa()
@@ -186,9 +187,10 @@ class AppBandeja : ApplicationContext
         int minutos = MinutosPausa();
         var ahora = DateTime.Now;
         // Si estuvo más de 10 min sin usar el control, la sesión empieza de nuevo
-        if (ultimaActividadGlobal == DateTime.MinValue || (ahora - ultimaActividadGlobal).TotalMinutes > 10) { inicioSesion = DateTime.MinValue; pausasAvisadas = 0; return; }
+        if (ultimaActividadGlobal == DateTime.MinValue || (ahora - ultimaActividadGlobal).TotalMinutes > 10) { inicioSesion = DateTime.MinValue; pausasAvisadas = 0; ProximaPausa = DateTime.MinValue; return; }
         if (inicioSesion == DateTime.MinValue) inicioSesion = ultimaActividadGlobal;
-        if (minutos <= 0) return;
+        if (minutos <= 0) { ProximaPausa = DateTime.MinValue; return; }
+        ProximaPausa = inicioSesion.AddMinutes(minutos * (pausasAvisadas + 1));
         double jugados = (ahora - inicioSesion).TotalMinutes;
         if (jugados >= minutos * (pausasAvisadas + 1))
         {
@@ -1647,6 +1649,331 @@ static class Conocidos
         return dias == 1 ? "ayer" : "hace " + dias + " días";
     }
 }
+
+// ---- Datos que puede mostrar la batería sobre el juego (se eligen en su propia pantalla) ----
+static class DatosCartel
+{
+    public class Opcion { public string Texto, Clave; public int Pred; public Opcion(string t, string c, int p) { Texto = t; Clave = c; Pred = p; } }
+
+    // Grupos tal como se ven en la pantalla de elección
+    public static readonly string[] Grupos = { "Básicos", "Juego", "Internet", "PC" };
+    public static readonly Opcion[][] Opciones =
+    {
+        new[] { new Opcion("Hora", "CF_Hora", 1), new Opcion("Fecha", "CF_Fecha", 0), new Opcion("Tiempo restante", "CF_Restante", 0), new Opcion("Otros aparatos", "CF_Otros", 0) },
+        new[] { new Opcion("Este juego hoy", "CF_Juego", 0), new Opcion("Total de hoy", "CF_TotalHoy", 0), new Opcion("Cronómetro", "CF_Crono", 0), new Opcion("Próxima pausa", "CF_Pausa", 0) },
+        new[] { new Opcion("Clima", "CF_Clima", 0), new Opcion("Dólar", "CF_Dolar", 0), new Opcion("Acción", "CF_Accion", 0), new Opcion("Bitcoin", "CF_Btc", 0) },
+        new[] { new Opcion("CPU y RAM", "CF_PC", 0), new Opcion("Temperatura", "CF_Temp", 0), new Opcion("Ping", "CF_Ping", 0), new Opcion("Descarga", "CF_Red", 0), new Opcion("Notebook", "CF_Notebook", 0) },
+    };
+
+    public static readonly string[] TiposDolar = { "Blue", "Oficial", "MEP" };
+    static readonly string[] RutasDolar = { "blue", "oficial", "bolsa" };
+    public static readonly string[] Acciones = { "SPY", "AAPL", "MELI", "NVDA", "TSLA", "KO" };
+
+    public static bool Activo(string clave)
+    {
+        foreach (var g in Opciones) foreach (var o in g) if (o.Clave == clave) return AppBandeja.LeerInt(clave, o.Pred) != 0;
+        return false;
+    }
+
+    static readonly System.Globalization.CultureInfo AR = new System.Globalization.CultureInfo("es-AR");
+    static string Num(double v, int dec) { return v.ToString("N" + dec, AR); }
+    static string Variacion(double p) { return (p >= 0 ? "▲ " : "▼ ") + Num(Math.Abs(p), 1) + "%"; }
+
+    static string Tiempo(int seg)
+    {
+        int min = Math.Max(0, seg) / 60;
+        return min < 60 ? min + " min" : (min / 60) + " h " + (min % 60).ToString("00") + " min";
+    }
+
+    // ================= Internet (se actualiza en segundo plano, solo lo que está prendido) =================
+    static string clima, ciudad, dolar, accion, btc;
+    static DateTime tClima, tDolar, tAccion, tBtc, tUbic;
+    static double lat = -34.6, lon = -58.38;   // Buenos Aires si no se puede detectar
+    static int buscando;
+    public static string Ciudad { get { return ciudad; } }
+
+    static string Bajar(string url)
+    {
+        ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
+        using (var w = new WebClient())
+        {
+            w.Encoding = Encoding.UTF8;
+            w.Headers[HttpRequestHeader.UserAgent] = "Mozilla/5.0 BateriaDualSense";
+            return w.DownloadString(url);
+        }
+    }
+    static double NumJson(string json, string campo)
+    {
+        var m = Regex.Match(json, "\"" + campo + "\"\\s*:\\s*\"?(-?[0-9.]+(?:[eE][-+]?[0-9]+)?)");
+        if (!m.Success) throw new Exception("Falta " + campo);
+        return double.Parse(m.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture);
+    }
+    static string TextoJson(string json, string campo)
+    {
+        var m = Regex.Match(json, "\"" + campo + "\"\\s*:\\s*\"([^\"]*)\"");
+        return m.Success ? Regex.Unescape(m.Groups[1].Value) : null;
+    }
+
+    static string Cielo(int c)
+    {
+        if (c == 0) return "Despejado";
+        if (c <= 2) return "Algo nublado";
+        if (c == 3) return "Nublado";
+        if (c == 45 || c == 48) return "Niebla";
+        if (c >= 51 && c <= 57) return "Llovizna";
+        if (c >= 61 && c <= 67) return "Lluvia";
+        if (c >= 71 && c <= 77) return "Nieve";
+        if (c >= 80 && c <= 82) return "Chaparrones";
+        if (c >= 95) return "Tormenta";
+        return "";
+    }
+
+    static void ActualizarInternet()
+    {
+        var ahora = DateTime.Now;
+        if (Activo("CF_Clima") && (ahora - tClima).TotalMinutes > 10)
+            try
+            {
+                if (tUbic == DateTime.MinValue)
+                {
+                    tUbic = ahora;
+                    try
+                    {
+                        string u = Bajar("https://ipwho.is/");
+                        lat = NumJson(u, "latitude"); lon = NumJson(u, "longitude"); ciudad = TextoJson(u, "city");
+                    }
+                    catch (Exception ex) { Registro.Error("Clima (ubicación)", ex); }
+                }
+                string j = Bajar("https://api.open-meteo.com/v1/forecast?latitude=" + lat.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    + "&longitude=" + lon.ToString(System.Globalization.CultureInfo.InvariantCulture) + "&current=temperature_2m,weather_code");
+                int i = j.IndexOf("\"current\"");
+                string cur = i >= 0 ? j.Substring(i) : j;
+                double t = NumJson(cur, "temperature_2m"); int code = (int)NumJson(cur, "weather_code");
+                string cielo = Cielo(code);
+                clima = Math.Round(t) + "°" + (cielo.Length > 0 ? " · " + cielo : "");
+                tClima = ahora;
+            }
+            catch (Exception ex) { tClima = ahora.AddMinutes(-7); Registro.Error("Clima", ex); }
+
+        if (Activo("CF_Dolar") && (ahora - tDolar).TotalMinutes > 5)
+            try
+            {
+                int tipo = Math.Max(0, Math.Min(2, AppBandeja.LeerInt("CF_DolarTipo", 0)));
+                string j = Bajar("https://dolarapi.com/v1/dolares/" + RutasDolar[tipo]);
+                dolar = "$" + Num(NumJson(j, "venta"), 0);
+                tDolar = ahora;
+            }
+            catch (Exception ex) { tDolar = ahora.AddMinutes(-3); Registro.Error("Dólar", ex); }
+
+        if (Activo("CF_Accion") && (ahora - tAccion).TotalMinutes > 5)
+            try
+            {
+                string sim = Acciones[Math.Max(0, Math.Min(Acciones.Length - 1, AppBandeja.LeerInt("CF_AccionCual", 0)))];
+                string j = Bajar("https://query1.finance.yahoo.com/v8/finance/chart/" + sim + "?range=1d&interval=1d");
+                double precio = NumJson(j, "regularMarketPrice"), antes = NumJson(j, "chartPreviousClose");
+                accion = "$" + Num(precio, 2) + "  " + Variacion((precio - antes) / antes * 100);
+                tAccion = ahora;
+            }
+            catch (Exception ex) { tAccion = ahora.AddMinutes(-3); Registro.Error("Acción", ex); }
+
+        if (Activo("CF_Btc") && (ahora - tBtc).TotalMinutes > 5)
+            try
+            {
+                string j = Bajar("https://api.exchange.coinbase.com/products/BTC-USD/stats");
+                double precio = NumJson(j, "last"), abrio = NumJson(j, "open");
+                string v = abrio > 0 ? "  " + Variacion((precio - abrio) / abrio * 100) : "";
+                btc = "$" + Num(precio, 0) + v;
+                tBtc = ahora;
+            }
+            catch (Exception ex) { tBtc = ahora.AddMinutes(-3); Registro.Error("Bitcoin", ex); }
+    }
+
+    // Al cambiar el tipo de dólar o la acción, se vuelve a buscar enseguida
+    public static void Refrescar() { tDolar = tAccion = DateTime.MinValue; dolar = accion = null; }
+
+    // ================= PC =================
+    [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+    [StructLayout(LayoutKind.Sequential)] class MEMSTAT { public uint Len = 64, Load; public ulong TotPhys, AvailPhys, TotPage, AvailPage, TotVirt, AvailVirt, AvailExt; }
+    [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] MEMSTAT m);
+    static long uIdle, uKer, uUser; static int cpu = -1;
+    static int LeerCpu()
+    {
+        long i, k, u;
+        if (!GetSystemTimes(out i, out k, out u)) return cpu;
+        long di = i - uIdle, dt = (k - uKer) + (u - uUser);
+        if (uKer != 0 && dt > 0) cpu = (int)Math.Round(100.0 * (dt - di) / dt);
+        uIdle = i; uKer = k; uUser = u;
+        return Math.Max(0, Math.Min(100, cpu));
+    }
+    static int LeerRam() { var m = new MEMSTAT(); return GlobalMemoryStatusEx(m) ? (int)m.Load : -1; }
+
+    static string temp; static DateTime tTemp; static bool sinTemp;
+    static void ActualizarTemp()
+    {
+        if (!Activo("CF_Temp") || sinTemp || (DateTime.Now - tTemp).TotalSeconds < 10) return;
+        tTemp = DateTime.Now;
+        var partes = new List<string>();
+        // Placa de video NVIDIA
+        try
+        {
+            string smi = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "nvidia-smi.exe");
+            if (File.Exists(smi))
+            {
+                var psi = new System.Diagnostics.ProcessStartInfo(smi, "--query-gpu=temperature.gpu --format=csv,noheader,nounits")
+                { CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true };
+                using (var p = System.Diagnostics.Process.Start(psi))
+                {
+                    string s = p.StandardOutput.ReadToEnd(); p.WaitForExit(3000);
+                    int t; if (int.TryParse(s.Trim().Split('\n')[0].Trim(), out t)) partes.Add("Video " + t + "°");
+                }
+            }
+        }
+        catch { }
+        // Sensores de la placa (no necesitan permisos de administrador)
+        try
+        {
+            using (var b = new System.Management.ManagementObjectSearcher(@"root\CIMV2", "SELECT HighPrecisionTemperature, Temperature FROM Win32_PerfFormattedData_Counters_ThermalZoneInformation"))
+            {
+                double max = 0;
+                foreach (System.Management.ManagementObject o in b.Get())
+                {
+                    double k = 0;
+                    try { k = Convert.ToDouble(o["HighPrecisionTemperature"]) / 10.0; } catch { }
+                    if (k <= 0) try { k = Convert.ToDouble(o["Temperature"]); } catch { }
+                    if (k > 200) max = Math.Max(max, k - 273.15);
+                }
+                if (max > 0) partes.Add("Placa " + Math.Round(max) + "°");
+            }
+        }
+        catch { }
+        if (partes.Count == 0) { sinTemp = true; temp = "No disponible"; return; }
+        temp = string.Join(" · ", partes.ToArray());
+    }
+
+    static string ping; static DateTime tPing; static int pingando;
+    static void ActualizarPing()
+    {
+        if (!Activo("CF_Ping") || (DateTime.Now - tPing).TotalSeconds < 5 || Interlocked.Exchange(ref pingando, 1) == 1) return;
+        tPing = DateTime.Now;
+        try
+        {
+            using (var p = new System.Net.NetworkInformation.Ping())
+            {
+                var r = p.Send("1.1.1.1", 1500);
+                ping = r.Status == System.Net.NetworkInformation.IPStatus.Success ? r.RoundtripTime + " ms" : "Sin conexión";
+            }
+        }
+        catch { ping = "Sin conexión"; }
+        finally { Interlocked.Exchange(ref pingando, 0); }
+    }
+
+    static long bytesAntes; static DateTime tBytes; static string red;
+    static void ActualizarRed()
+    {
+        if (!Activo("CF_Red")) return;
+        var ahora = DateTime.Now;
+        if ((ahora - tBytes).TotalSeconds < 2) return;
+        long total = 0;
+        try
+        {
+            foreach (var n in System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces())
+                if (n.OperationalStatus == System.Net.NetworkInformation.OperationalStatus.Up
+                    && n.NetworkInterfaceType != System.Net.NetworkInformation.NetworkInterfaceType.Loopback)
+                    total += n.GetIPv4Statistics().BytesReceived;
+        }
+        catch { return; }
+        if (bytesAntes > 0 && tBytes != DateTime.MinValue)
+        {
+            double porSeg = Math.Max(0, total - bytesAntes) / (ahora - tBytes).TotalSeconds;
+            red = porSeg >= 1048576 ? Num(porSeg / 1048576, 1) + " MB/s" : Num(porSeg / 1024, 0) + " KB/s";
+        }
+        bytesAntes = total; tBytes = ahora;
+    }
+
+    // ================= Juego =================
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out int pid);
+    static readonly Dictionary<int, DateTime> vistoDesde = new Dictionary<int, DateTime>();
+    static string Cronometro()
+    {
+        int pid; GetWindowThreadProcessId(GetForegroundWindow(), out pid);
+        if (pid == 0) return null;
+        DateTime inicio;
+        if (!vistoDesde.TryGetValue(pid, out inicio))
+        {
+            try { using (var p = System.Diagnostics.Process.GetProcessById(pid)) inicio = p.StartTime; }
+            catch { inicio = DateTime.Now; }   // algunos juegos no dejan ver cuándo se abrieron: se cuenta desde ahora
+            if (vistoDesde.Count > 50) vistoDesde.Clear();
+            vistoDesde[pid] = inicio;
+        }
+        var t = DateTime.Now - inicio;
+        return ((int)t.TotalHours) + ":" + t.Minutes.ToString("00") + ":" + t.Seconds.ToString("00");
+    }
+
+    // ================= Armar las filas =================
+    public static List<KeyValuePair<string, string>> Filas(List<Dispositivo> datos)
+    {
+        var l = new List<KeyValuePair<string, string>>();
+        Action<string, string> add = (a, b) => { if (!string.IsNullOrEmpty(b)) l.Add(new KeyValuePair<string, string>(a, b)); };
+        try
+        {
+            // Lo que tarda (internet, temperatura, ping) va en segundo plano
+            if (Interlocked.Exchange(ref buscando, 1) == 0)
+                new Thread(() => { try { ActualizarInternet(); ActualizarTemp(); ActualizarPing(); } catch { } finally { Interlocked.Exchange(ref buscando, 0); } }) { IsBackground = true }.Start();
+            ActualizarRed();
+
+            var controles = datos.FindAll(x => x.EsDualSense);
+            if (Activo("CF_Hora")) add("Hora", DateTime.Now.ToString("HH:mm"));
+            if (Activo("CF_Fecha")) { string f = DateTime.Now.ToString("ddd dd/MM", AR); add("Fecha", char.ToUpper(f[0]) + f.Substring(1).Replace(".", "")); }
+            if (Activo("CF_Restante"))
+                foreach (var d in controles)
+                    add("Le queda" + (controles.Count > 1 ? " (" + d.Nombre + ")" : ""),
+                        d.Lleno ? "Carga completa" : d.Cargando ? "Cargando" : string.IsNullOrEmpty(d.Restante) ? "Calculando..." : d.Restante.Replace("Quedan ", ""));
+            if (Activo("CF_Otros"))
+                foreach (var d in datos.FindAll(x => !x.EsDualSense && !x.Desconectado)) add(d.Nombre, d.Porcentaje + "%");
+
+            string nombre, ruta, exe = null;
+            bool hayJuego = false; JuegoInfo j = null;
+            if (Activo("CF_Juego") || Activo("CF_Crono"))
+            {
+                exe = Juegos.Adelante(out nombre, out ruta);
+                hayJuego = Juegos.EsJuegoPosible(exe);
+                if (hayJuego) Juegos.Lista.TryGetValue(exe, out j);
+            }
+            if (Activo("CF_Juego") && j != null) add(j.Nombre ?? exe, "Hoy " + Tiempo(j.Hoy));
+            if (Activo("CF_TotalHoy")) { int t = 0; foreach (var x in Juegos.Lista.Values) t += x.Hoy; add("Jugado hoy", Tiempo(t)); }
+            if (Activo("CF_Crono") && hayJuego) add("Partida", Cronometro());
+            if (Activo("CF_Pausa"))
+            {
+                if (AppBandeja.MinutosPausa() <= 0) add("Próxima pausa", "Apagada");
+                else if (AppBandeja.ProximaPausa != DateTime.MinValue) add("Próxima pausa", "en " + Tiempo((int)(AppBandeja.ProximaPausa - DateTime.Now).TotalSeconds + 59));
+            }
+
+            if (Activo("CF_Clima")) add(ciudad ?? "Clima", clima ?? "Buscando...");
+            if (Activo("CF_Dolar")) add("Dólar " + TiposDolar[Math.Max(0, Math.Min(2, AppBandeja.LeerInt("CF_DolarTipo", 0)))].ToLower(), dolar ?? "Buscando...");
+            if (Activo("CF_Accion")) add(Acciones[Math.Max(0, Math.Min(Acciones.Length - 1, AppBandeja.LeerInt("CF_AccionCual", 0)))], accion ?? "Buscando...");
+            if (Activo("CF_Btc")) add("Bitcoin", btc ?? "Buscando...");
+
+            if (Activo("CF_PC"))
+            {
+                add("CPU", LeerCpu() + "%");
+                int ram = LeerRam(); if (ram >= 0) add("RAM", ram + "%");
+            }
+            if (Activo("CF_Temp")) add("Temperatura", temp ?? "Midiendo...");
+            if (Activo("CF_Ping")) add("Ping", ping ?? "Midiendo...");
+            if (Activo("CF_Red")) add("Descarga", red ?? "Midiendo...");
+            if (Activo("CF_Notebook"))
+            {
+                var ps = SystemInformation.PowerStatus;
+                if ((ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0 && ps.BatteryLifePercent <= 1)
+                    add("Notebook", Math.Round(ps.BatteryLifePercent * 100) + "%" + (ps.PowerLineStatus == PowerLineStatus.Online ? " · Enchufada" : ""));
+                else add("Notebook", "Sin batería");
+            }
+        }
+        catch (Exception ex) { Registro.Error("Cartel fijo (datos)", ex); }
+        return l;
+    }
+}
 // ---- Ventana principal (dibujada a mano: liviana y con estilo propio) ----
 class Interfaz
 {
@@ -1800,8 +2127,8 @@ class Interfaz
         return "Segoe UI Symbol";
     }
 
-    static readonly string[] Titulos = { "Todos los dispositivos", "Controles", "Auriculares", "Teclados", "Mouse", "Otros dispositivos", "Configuración", "Agregar dispositivo", "Control", "Prueba del control", "Horas de juego", "Botones más usados", "Estadísticas de carga", "Alcance del Bluetooth" };
-    static readonly string[] Glifos = { "", "", "", "", "", "", "", "\uE710", "\uE7FC", "\uE7FC", "\uE768", "\uE7FC", "\uE7FC", "\uE7FC" };
+    static readonly string[] Titulos = { "Todos los dispositivos", "Controles", "Auriculares", "Teclados", "Mouse", "Otros dispositivos", "Configuración", "Agregar dispositivo", "Control", "Prueba del control", "Horas de juego", "Botones más usados", "Estadísticas de carga", "Alcance del Bluetooth", "Batería sobre el juego" };
+    static readonly string[] Glifos = { "", "", "", "", "", "", "", "\uE710", "\uE7FC", "\uE7FC", "\uE768", "\uE7FC", "\uE7FC", "\uE7FC", "\uE7FC" };
     static readonly string[] Tipos = { "Dispositivo", "Control", "Auriculares", "Teclado", "Mouse", "Dispositivo" };
 
     public List<Dispositivo> Visibles()
@@ -1825,6 +2152,7 @@ class Interfaz
         }
         if (Categoria == Cat.Detalle) return Arriba + 94 + 186 + 200 + AltoFila + 24;
         if (Categoria == Cat.Botones) return Arriba + 64 + 10 + 320 + 24;
+        if (Categoria == Cat.Cartel) return Arriba + AltoDatosCartel + 10 + AltoOpcionesCartel + 24;
         if (Categoria == Cat.Cargas) return Arriba + 94 + 136 + 10 + 46 + 5 * 32 + 10 + 24;
         if (Categoria == Cat.Alcance) return Arriba + 94 + 230 + 10 + 64 + 24;
         if (Categoria == Cat.Prueba) return Arriba + 190 + 10 + 74 + 10 + 120 + 10 + 74 + 24;
@@ -1863,6 +2191,7 @@ class Interfaz
         if (Categoria == Cat.Juegos) { PintarJuegos(g, x0, ancho); return; }
         if (Categoria == Cat.Botones) { PintarBotones(g, x0, ancho, det); return; }
         if (Categoria == Cat.Cargas) { PintarCargas(g, x0, ancho, det); return; }
+        if (Categoria == Cat.Cartel) { PintarCartel(g, x0, ancho); return; }
         if (Categoria == Cat.Alcance) { PintarAlcance(g, x0, ancho, det); return; }
         if (Categoria == Cat.Agregar) { PintarAgregar(g, x0, ancho); return; }
 
@@ -2013,7 +2342,7 @@ class Interfaz
     void ItemMenu(Graphics g, int c, int y)
     {
         var r = new Rectangle(10, y, AnchoMenu - 20, 34);
-        bool sel = Categoria == c, hover = r.Contains(Mouse);
+        bool sel = Categoria == c || (c == Cat.Config && Categoria == Cat.Cartel), hover = r.Contains(Mouse);
         if (sel || hover)
         {
             using (var path = Dibujo.Redondeado(r, 6))
@@ -2450,30 +2779,36 @@ class Interfaz
         }
     }
 
-    // ---- Batería sobre el juego: qué datos muestra ----
-    const int AltoCartel = 64 + 40 + 14;
+    // ---- Batería sobre el juego ----
+    const int AltoCartel = 76;
     public Action AlAlternarCartel;
     public Func<bool> CartelVisible;
 
+    // En Configuración → Avisos: acceso rápido
     void PintarOpcionesCartel(Graphics g, Rectangle r)
     {
         Panel(g, r);
         Texto(g, "Batería sobre el juego", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 300, 22), false);
         MarcarSi(g, Rectangle.Inflate(r, -6, -2), "Batería sobre el juego");
-        Texto(g, "Con Ctrl+Alt+B o PS + △. Tocá los datos que querés ver:", FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 170, 20), false);
+        Texto(g, "Se muestra con Ctrl+Alt+B o PS + △.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 38, r.Width - 290, 20), false);
         bool vis = CartelVisible != null && CartelVisible();
-        Boton(g, new Rectangle(r.Right - 20 - 110, r.Y + 16, 110, 32), vis ? "Ocultar" : "Mostrar", false, true, AlAlternarCartel);
-        // Pastillas que se prenden y apagan (se pueden elegir varias); ocupan justo el ancho de la fila
-        int n = CartelFijo.OpcionesExtra.Length, gap = 6, anchoFila = r.Width - 40;
+        Boton(g, new Rectangle(r.Right - 20 - 130, r.Y + 21, 130, 34), "Elegir datos", false, true, () => { Categoria = Cat.Cartel; if (AlCambiar != null) AlCambiar(); });
+        Boton(g, new Rectangle(r.Right - 20 - 130 - 8 - 110, r.Y + 21, 110, 34), vis ? "Ocultar" : "Mostrar", false, true, AlAlternarCartel);
+    }
+
+    // Pastillas que se prenden y apagan (se pueden elegir varias); ocupan justo el ancho de la fila
+    void FilaMulti(Graphics g, int x0, int y, int anchoFila, DatosCartel.Opcion[] ops)
+    {
+        int n = ops.Length, gap = 6;
         var nat = new float[n]; float suma = 0;
-        for (int i = 0; i < n; i++) { nat[i] = g.MeasureString(CartelFijo.OpcionesExtra[i], FSub).Width + 28; suma += nat[i]; }
+        for (int i = 0; i < n; i++) { nat[i] = g.MeasureString("✓ " + ops[i].Texto, FSub).Width + 22; suma += nat[i]; }
         float sobra = Math.Max(0, anchoFila - gap * (n - 1) - suma) / n;
-        float x = r.X + 20; int y = r.Y + 66;
+        float x = x0;
         for (int i = 0; i < n; i++)
         {
-            string t = CartelFijo.OpcionesExtra[i];
-            bool on = CartelFijo.Activo(i);
-            int x1 = (int)Math.Round(x), x2 = i == n - 1 ? r.Right - 20 : (int)Math.Round(x + nat[i] + sobra);
+            var o = ops[i];
+            bool on = AppBandeja.LeerInt(o.Clave, o.Pred) != 0;
+            int x1 = (int)Math.Round(x), x2 = i == n - 1 ? x0 + anchoFila : (int)Math.Round(x + nat[i] + sobra);
             var rc = new Rectangle(x1, y, x2 - x1, 30);
             bool hov = rc.Contains(Mouse);
             using (var path = Dibujo.Redondeado(rc, 15))
@@ -2481,11 +2816,46 @@ class Interfaz
                 using (var b = new SolidBrush(on ? CAzul : hov ? CSel : CCaja)) g.FillPath(b, path);
                 if (!on) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
             }
-            Texto(g, (on ? "✓ " : "") + t, FSub, on ? Color.White : CTexto, rc, true);
-            string clave = CartelFijo.ClavesExtra[i]; int pred = i == 0 ? 1 : 0;
+            Texto(g, (on ? "✓ " : "") + o.Texto, FSub, on ? Color.White : CTexto, rc, true);
+            string clave = o.Clave; int pred = o.Pred;
             Zonas.Add(new KeyValuePair<Rectangle, Action>(rc, () => { if (AlCambiarAjuste != null) AlCambiarAjuste(clave + "|" + pred); }));
             x += nat[i] + sobra + gap;
         }
+    }
+
+    const int AltoGrupoCartel = 62, AltoOpcionesCartel = 16 + 3 * 42;
+    int AltoDatosCartel { get { return 62 + DatosCartel.Grupos.Length * AltoGrupoCartel; } }
+
+    // Pantalla propia: qué datos muestra
+    void PintarCartel(Graphics g, int x0, int ancho)
+    {
+        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", false, true, () => { Categoria = Cat.Config; PestanaConfig = 1; if (AlCambiar != null) AlCambiar(); });
+        bool vis = CartelVisible != null && CartelVisible();
+        Boton(g, new Rectangle(x0 + ancho - 100 - 8 - 110, 22, 110, 34), vis ? "Ocultar" : "Mostrar", false, true, AlAlternarCartel);
+
+        var r = new Rectangle(x0, Arriba, ancho, AltoDatosCartel);
+        Panel(g, r);
+        Texto(g, "Qué datos muestra", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 300, 22), false);
+        Texto(g, "Tocá para prender o apagar. Se pueden elegir varios.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 40, 20), false);
+        int y = r.Y + 62;
+        for (int i = 0; i < DatosCartel.Grupos.Length; i++)
+        {
+            Texto(g, DatosCartel.Grupos[i], FMenu, CGris, new Rectangle(r.X + 20, y, 200, 20), false);
+            FilaMulti(g, r.X + 20, y + 22, r.Width - 40, DatosCartel.Opciones[i]);
+            y += AltoGrupoCartel;
+        }
+
+        var ro = new Rectangle(x0, r.Bottom + 10, ancho, AltoOpcionesCartel);
+        Panel(g, ro);
+        int oy = ro.Y + 12;
+        FilaChips(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), "Dólar", DatosCartel.TiposDolar,
+            Math.Max(0, Math.Min(2, AppBandeja.LeerInt("CF_DolarTipo", 0))), op => { AppBandeja.GuardarInt("CF_DolarTipo", op); DatosCartel.Refrescar(); if (AlCambiar != null) AlCambiar(); });
+        oy += 42;
+        FilaChips(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), "Acción", DatosCartel.Acciones,
+            Math.Max(0, Math.Min(DatosCartel.Acciones.Length - 1, AppBandeja.LeerInt("CF_AccionCual", 0))), op => { AppBandeja.GuardarInt("CF_AccionCual", op); DatosCartel.Refrescar(); if (AlCambiar != null) AlCambiar(); });
+        oy += 42;
+        Texto(g, "Clima", FMenu, CTexto, new Rectangle(ro.X + 20, oy, 150, 32), false);
+        Texto(g, (DatosCartel.Ciudad ?? "Tu ciudad") + " (se detecta sola por internet)", FMenu, CGris, new Rectangle(ro.X + 170, oy, ro.Width - 190, 32), false);
     }
 
     public int VersionNotas;   // qué versión se está mirando en Novedades
@@ -4723,67 +5093,6 @@ class CartelFijo : Form
 
     public void Actualizar(List<Dispositivo> lista) { datos = lista; if (IsHandleCreated && arriba.Enabled) Pintar(); }
 
-    // ---- Datos extra que se pueden elegir (Configuración → Avisos) ----
-    public static readonly string[] OpcionesExtra = { "Hora", "Tiempo restante", "Juego", "CPU y RAM", "Otros aparatos" };
-    public static readonly string[] ClavesExtra = { "CF_Hora", "CF_Restante", "CF_Juego", "CF_PC", "CF_Otros" };
-    public static bool Activo(int i) { return AppBandeja.LeerInt(ClavesExtra[i], i == 0 ? 1 : 0) != 0; }
-
-    [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
-    [StructLayout(LayoutKind.Sequential)] class MEMSTAT { public uint Len = 64, Load; public ulong TotPhys, AvailPhys, TotPage, AvailPage, TotVirt, AvailVirt, AvailExt; }
-    [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] MEMSTAT m);
-    static long uIdle, uKer, uUser; static int cpu = -1;
-
-    static int LeerCpu()
-    {
-        long i, k, u;
-        if (!GetSystemTimes(out i, out k, out u)) return cpu;
-        long di = i - uIdle, dt = (k - uKer) + (u - uUser);
-        if (uKer != 0 && dt > 0) cpu = (int)Math.Round(100.0 * (dt - di) / dt);
-        uIdle = i; uKer = k; uUser = u;
-        return Math.Max(0, Math.Min(100, cpu));
-    }
-
-    static int LeerRam() { var m = new MEMSTAT(); return GlobalMemoryStatusEx(m) ? (int)m.Load : -1; }
-
-    static string Tiempo(int seg)
-    {
-        int min = seg / 60;
-        return min < 60 ? min + " min" : (min / 60) + " h " + (min % 60).ToString("00") + " min";
-    }
-
-    // Filas extra: texto de la izquierda (gris) y valor de la derecha (blanco)
-    public static List<KeyValuePair<string, string>> Extras(List<Dispositivo> datos)
-    {
-        var l = new List<KeyValuePair<string, string>>();
-        try
-        {
-            if (Activo(0)) l.Add(new KeyValuePair<string, string>("Hora", DateTime.Now.ToString("HH:mm")));
-            if (Activo(1))
-                foreach (var d in datos.FindAll(x => x.EsDualSense))
-                {
-                    string v = d.Lleno ? "Carga completa" : d.Cargando ? "Cargando" : string.IsNullOrEmpty(d.Restante) ? "Calculando..." : d.Restante.Replace("Quedan ", "");
-                    l.Add(new KeyValuePair<string, string>("Le queda" + (datos.FindAll(x => x.EsDualSense).Count > 1 ? " (" + d.Nombre + ")" : ""), v));
-                }
-            if (Activo(2))
-            {
-                string nombre, ruta, exe = Juegos.Adelante(out nombre, out ruta);
-                JuegoInfo j;
-                if (Juegos.EsJuegoPosible(exe) && Juegos.Lista.TryGetValue(exe, out j))
-                    l.Add(new KeyValuePair<string, string>(j.Nombre ?? nombre ?? exe, "Hoy " + Tiempo(j.Hoy)));
-            }
-            if (Activo(3))
-            {
-                l.Add(new KeyValuePair<string, string>("CPU", LeerCpu() + "%"));
-                int ram = LeerRam(); if (ram >= 0) l.Add(new KeyValuePair<string, string>("RAM", ram + "%"));
-            }
-            if (Activo(4))
-                foreach (var d in datos.FindAll(x => !x.EsDualSense && !x.Desconectado))
-                    l.Add(new KeyValuePair<string, string>(d.Nombre, d.Porcentaje + "%"));
-        }
-        catch (Exception ex) { Registro.Error("Cartel fijo (datos)", ex); }
-        return l;
-    }
-
     string firma = "";
 
     public void Ocultar() { arriba.Stop(); if (IsHandleCreated) SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x80); }
@@ -4793,7 +5102,7 @@ class CartelFijo : Form
     void Pintar()
     {
         var controles = datos.FindAll(d => d.EsDualSense);
-        var extras = Extras(datos);
+        var extras = DatosCartel.Filas(datos);
         var sb = new StringBuilder();
         foreach (var d in controles) sb.Append(d.Nombre).Append(d.Porcentaje).Append(d.Cargando).Append(d.Lleno).Append('|');
         foreach (var x in extras) sb.Append(x.Key).Append(x.Value).Append('|');
@@ -4884,7 +5193,18 @@ class CartelFijo : Form
             {
                 float anchoV = g.MeasureString(x.Value, fv).Width;
                 g.DrawString(x.Key, fl, gris, new RectangleF(14, y, 202 - anchoV - 8, AltoExtra), izq);
-                g.DrawString(x.Value, fv, blanco, new RectangleF(14, y, 202, AltoExtra), der);
+                int corte = x.Value.IndexOf("  ");
+                if (corte > 0 && (x.Value.Contains("▲") || x.Value.Contains("▼")))
+                {
+                    // Precio en blanco y la variación en verde (sube) o rojo (baja)
+                    string precio = x.Value.Substring(0, corte), cambio = x.Value.Substring(corte + 2);
+                    bool sube = cambio.Contains("▲");
+                    float anchoC = g.MeasureString(cambio, fv).Width;
+                    using (var c = new SolidBrush(sube ? Color.FromArgb(63, 200, 90) : Color.FromArgb(240, 82, 82)))
+                        g.DrawString(cambio, fv, c, new RectangleF(14, y, 202, AltoExtra), der);
+                    g.DrawString(precio, fv, blanco, new RectangleF(14, y, 202 - anchoC + 4, AltoExtra), der);
+                }
+                else g.DrawString(x.Value, fv, blanco, new RectangleF(14, y, 202, AltoExtra), der);
                 y += AltoExtra;
             }
     }
@@ -5567,7 +5887,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "2.9.4";
+    public const string Version = "2.9.5";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -5731,9 +6051,15 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Batería sobre el juego: pantalla propia para elegir qué datos muestra.",
+            "Nuevos: fecha, total jugado hoy, cronómetro de la partida y próxima pausa.",
+            "De internet: clima, dólar (blue, oficial o MEP), una acción y bitcoin.",
+            "De la PC: temperatura, ping, velocidad de descarga y batería de notebook."
+        },
         new[] {
             "La batería sobre el juego ahora puede mostrar más datos.",
             "Hora, tiempo restante, tiempo jugado hoy, CPU y RAM, y otros aparatos.",
