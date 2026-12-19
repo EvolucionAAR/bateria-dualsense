@@ -5202,7 +5202,7 @@ class CartelFijo : Form
                     float anchoC = g.MeasureString(cambio, fv).Width;
                     using (var c = new SolidBrush(sube ? Color.FromArgb(63, 200, 90) : Color.FromArgb(240, 82, 82)))
                         g.DrawString(cambio, fv, c, new RectangleF(14, y, 202, AltoExtra), der);
-                    g.DrawString(precio, fv, blanco, new RectangleF(14, y, 202 - anchoC + 4, AltoExtra), der);
+                    g.DrawString(precio, fv, blanco, new RectangleF(14, y, 202 - anchoC - 4, AltoExtra), der);
                 }
                 else g.DrawString(x.Value, fv, blanco, new RectangleF(14, y, 202, AltoExtra), der);
                 y += AltoExtra;
