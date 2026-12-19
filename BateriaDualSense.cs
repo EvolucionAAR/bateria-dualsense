@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("2.9.5.0")]
+[assembly: System.Reflection.AssemblyVersion("2.9.6.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -1686,7 +1686,7 @@ static class DatosCartel
     }
 
     // ================= Internet (se actualiza en segundo plano, solo lo que está prendido) =================
-    static string clima, ciudad, dolar, accion, btc;
+    static string ciudad, dolar;
     static DateTime tClima, tDolar, tAccion, tBtc, tUbic;
     static double lat = -34.6, lon = -58.38;   // Buenos Aires si no se puede detectar
     static int buscando;
@@ -1749,8 +1749,7 @@ static class DatosCartel
                 int i = j.IndexOf("\"current\"");
                 string cur = i >= 0 ? j.Substring(i) : j;
                 double t = NumJson(cur, "temperature_2m"); int code = (int)NumJson(cur, "weather_code");
-                string cielo = Cielo(code);
-                clima = Math.Round(t) + "°" + (cielo.Length > 0 ? " · " + cielo : "");
+                climaCielo = Cielo(code); codClima = code; climaTemp = Math.Round(t) + "°";
                 tClima = ahora;
             }
             catch (Exception ex) { tClima = ahora.AddMinutes(-7); Registro.Error("Clima", ex); }
@@ -1771,7 +1770,8 @@ static class DatosCartel
                 string sim = Acciones[Math.Max(0, Math.Min(Acciones.Length - 1, AppBandeja.LeerInt("CF_AccionCual", 0)))];
                 string j = Bajar("https://query1.finance.yahoo.com/v8/finance/chart/" + sim + "?range=1d&interval=1d");
                 double precio = NumJson(j, "regularMarketPrice"), antes = NumJson(j, "chartPreviousClose");
-                accion = "$" + Num(precio, 2) + "  " + Variacion((precio - antes) / antes * 100);
+                double va = (precio - antes) / antes * 100;
+                accionPrecio = "$" + Num(precio, 2); accionCambio = Variacion(va); accionSube = va >= 0 ? 1 : 2;
                 tAccion = ahora;
             }
             catch (Exception ex) { tAccion = ahora.AddMinutes(-3); Registro.Error("Acción", ex); }
@@ -1781,15 +1781,15 @@ static class DatosCartel
             {
                 string j = Bajar("https://api.exchange.coinbase.com/products/BTC-USD/stats");
                 double precio = NumJson(j, "last"), abrio = NumJson(j, "open");
-                string v = abrio > 0 ? "  " + Variacion((precio - abrio) / abrio * 100) : "";
-                btc = "$" + Num(precio, 0) + v;
+                double vb = abrio > 0 ? (precio - abrio) / abrio * 100 : 0;
+                btcPrecio = "$" + Num(precio, 0); btcCambio = abrio > 0 ? Variacion(vb) : null; btcSube = vb >= 0 ? 1 : 2;
                 tBtc = ahora;
             }
             catch (Exception ex) { tBtc = ahora.AddMinutes(-3); Registro.Error("Bitcoin", ex); }
     }
 
     // Al cambiar el tipo de dólar o la acción, se vuelve a buscar enseguida
-    public static void Refrescar() { tDolar = tAccion = DateTime.MinValue; dolar = accion = null; }
+    public static void Refrescar() { tDolar = tAccion = DateTime.MinValue; dolar = accionPrecio = accionCambio = null; }
 
     // ================= PC =================
     [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
@@ -1824,7 +1824,7 @@ static class DatosCartel
                 using (var p = System.Diagnostics.Process.Start(psi))
                 {
                     string s = p.StandardOutput.ReadToEnd(); p.WaitForExit(3000);
-                    int t; if (int.TryParse(s.Trim().Split('\n')[0].Trim(), out t)) partes.Add("Video " + t + "°");
+                    int t; if (int.TryParse(s.Trim().Split('\n')[0].Trim(), out t)) partes.Add(t + "° video");
                 }
             }
         }
@@ -1842,7 +1842,7 @@ static class DatosCartel
                     if (k <= 0) try { k = Convert.ToDouble(o["Temperature"]); } catch { }
                     if (k > 200) max = Math.Max(max, k - 273.15);
                 }
-                if (max > 0) partes.Add("Placa " + Math.Round(max) + "°");
+                if (max > 0) partes.Add(Math.Round(max) + "° placa");
             }
         }
         catch { }
@@ -1910,11 +1910,51 @@ static class DatosCartel
         return ((int)t.TotalHours) + ":" + t.Minutes.ToString("00") + ":" + t.Seconds.ToString("00");
     }
 
-    // ================= Armar las filas =================
+    // ================= Armar las fichas (cada dato con su ícono, color y textos) =================
+    public class Ficha
+    {
+        public int Grupo;            // 0 básicos, 1 juego, 2 internet, 3 PC
+        public string Icono;         // letra de la fuente de íconos
+        public string Etiqueta, Valor, Sub;
+        public int ColorSub;         // 0 normal, 1 verde (sube), 2 rojo (baja)
+    }
+
+    // Íconos (Font Awesome, incluida dentro del programa)
+    public const string IcReloj = "\uF017", IcCalendario = "\uF073", IcReloj2 = "\uF252", IcAuris = "\uF025", IcJuego = "\uF11B",
+        IcTotal = "\uF1DA", IcCrono = "\uF2F2", IcPausa = "\uF7B6", IcSol = "\uF185", IcNube = "\uF0C2", IcSolNube = "\uF6C4",
+        IcLluvia = "\uF73D", IcNieve = "\uF2DC", IcRayo = "\uF0E7", IcNiebla = "\uF75F", IcDolar = "\uF53A", IcAccion = "\uF201",
+        IcBtc = "\uE0B4", IcCpu = "\uF2DB", IcRam = "\uF538", IcTemp = "\uF2C9", IcPing = "\uF1EB", IcDescarga = "\uF019", IcNotebook = "\uF109";
+    public static string IcBateria(int p) { return p >= 88 ? "\uF240" : p >= 63 ? "\uF241" : p >= 38 ? "\uF242" : p >= 13 ? "\uF243" : "\uF244"; }
+
+    static string IcClima(int c)
+    {
+        if (c == 0) return IcSol;
+        if (c <= 2) return IcSolNube;
+        if (c == 3) return IcNube;
+        if (c == 45 || c == 48) return IcNiebla;
+        if (c >= 71 && c <= 77) return IcNieve;
+        if (c >= 95) return IcRayo;
+        if (c >= 51) return IcLluvia;
+        return IcSolNube;
+    }
+    static int codClima = -1;
+    static string climaTemp, climaCielo, accionPrecio, accionCambio, btcPrecio, btcCambio;
+    static int accionSube, btcSube;
+
+    // Lista simple (estilo Lista): etiqueta a la izquierda, valor a la derecha
     public static List<KeyValuePair<string, string>> Filas(List<Dispositivo> datos)
     {
         var l = new List<KeyValuePair<string, string>>();
-        Action<string, string> add = (a, b) => { if (!string.IsNullOrEmpty(b)) l.Add(new KeyValuePair<string, string>(a, b)); };
+        foreach (var f in Fichas(datos))
+            l.Add(new KeyValuePair<string, string>(f.Etiqueta, f.Valor + (string.IsNullOrEmpty(f.Sub) ? "" : (f.ColorSub != 0 ? "  " : " · ") + f.Sub)));
+        return l;
+    }
+
+    public static List<Ficha> Fichas(List<Dispositivo> datos)
+    {
+        var l = new List<Ficha>();
+        Action<int, string, string, string, string, int> add = (gr, ic, et, va, su, cs) =>
+        { if (!string.IsNullOrEmpty(va)) l.Add(new Ficha { Grupo = gr, Icono = ic, Etiqueta = et, Valor = va, Sub = su, ColorSub = cs }); };
         try
         {
             // Lo que tarda (internet, temperatura, ping) va en segundo plano
@@ -1923,14 +1963,18 @@ static class DatosCartel
             ActualizarRed();
 
             var controles = datos.FindAll(x => x.EsDualSense);
-            if (Activo("CF_Hora")) add("Hora", DateTime.Now.ToString("HH:mm"));
-            if (Activo("CF_Fecha")) { string f = DateTime.Now.ToString("ddd dd/MM", AR); add("Fecha", char.ToUpper(f[0]) + f.Substring(1).Replace(".", "")); }
+            if (Activo("CF_Hora")) add(0, IcReloj, "Hora", DateTime.Now.ToString("HH:mm"), null, 0);
+            if (Activo("CF_Fecha"))
+            {
+                string dia = DateTime.Now.ToString("dddd", AR);
+                add(0, IcCalendario, char.ToUpper(dia[0]) + dia.Substring(1), DateTime.Now.ToString("dd/MM"), null, 0);
+            }
             if (Activo("CF_Restante"))
                 foreach (var d in controles)
-                    add("Le queda" + (controles.Count > 1 ? " (" + d.Nombre + ")" : ""),
-                        d.Lleno ? "Carga completa" : d.Cargando ? "Cargando" : string.IsNullOrEmpty(d.Restante) ? "Calculando..." : d.Restante.Replace("Quedan ", ""));
+                    add(0, IcReloj2, "Le queda" + (controles.Count > 1 ? " (" + d.Nombre + ")" : ""),
+                        d.Lleno ? "Completa" : d.Cargando ? "Cargando" : string.IsNullOrEmpty(d.Restante) ? "Calculando" : d.Restante.Replace("Quedan ", ""), null, 0);
             if (Activo("CF_Otros"))
-                foreach (var d in datos.FindAll(x => !x.EsDualSense && !x.Desconectado)) add(d.Nombre, d.Porcentaje + "%");
+                foreach (var d in datos.FindAll(x => !x.EsDualSense && !x.Desconectado)) add(0, IcAuris, d.Nombre, d.Porcentaje + "%", null, 0);
 
             string nombre, ruta, exe = null;
             bool hayJuego = false; JuegoInfo j = null;
@@ -1940,38 +1984,48 @@ static class DatosCartel
                 hayJuego = Juegos.EsJuegoPosible(exe);
                 if (hayJuego) Juegos.Lista.TryGetValue(exe, out j);
             }
-            if (Activo("CF_Juego") && j != null) add(j.Nombre ?? exe, "Hoy " + Tiempo(j.Hoy));
-            if (Activo("CF_TotalHoy")) { int t = 0; foreach (var x in Juegos.Lista.Values) t += x.Hoy; add("Jugado hoy", Tiempo(t)); }
-            if (Activo("CF_Crono") && hayJuego) add("Partida", Cronometro());
+            if (Activo("CF_Juego") && j != null) add(1, IcJuego, j.Nombre ?? exe, Tiempo(j.Hoy), "hoy", 0);
+            if (Activo("CF_TotalHoy")) { int t = 0; foreach (var x in Juegos.Lista.Values) t += x.Hoy; add(1, IcTotal, "Jugado hoy", Tiempo(t), "en total", 0); }
+            if (Activo("CF_Crono") && hayJuego) add(1, IcCrono, "Partida", Cronometro(), null, 0);
             if (Activo("CF_Pausa"))
             {
-                if (AppBandeja.MinutosPausa() <= 0) add("Próxima pausa", "Apagada");
-                else if (AppBandeja.ProximaPausa != DateTime.MinValue) add("Próxima pausa", "en " + Tiempo((int)(AppBandeja.ProximaPausa - DateTime.Now).TotalSeconds + 59));
+                if (AppBandeja.MinutosPausa() <= 0) add(1, IcPausa, "Próxima pausa", "Apagada", null, 0);
+                else if (AppBandeja.ProximaPausa != DateTime.MinValue) add(1, IcPausa, "Próxima pausa", Tiempo((int)(AppBandeja.ProximaPausa - DateTime.Now).TotalSeconds + 59), "faltan", 0);
+                else add(1, IcPausa, "Próxima pausa", "Sin jugar", null, 0);
             }
 
-            if (Activo("CF_Clima")) add(ciudad ?? "Clima", clima ?? "Buscando...");
-            if (Activo("CF_Dolar")) add("Dólar " + TiposDolar[Math.Max(0, Math.Min(2, AppBandeja.LeerInt("CF_DolarTipo", 0)))].ToLower(), dolar ?? "Buscando...");
-            if (Activo("CF_Accion")) add(Acciones[Math.Max(0, Math.Min(Acciones.Length - 1, AppBandeja.LeerInt("CF_AccionCual", 0)))], accion ?? "Buscando...");
-            if (Activo("CF_Btc")) add("Bitcoin", btc ?? "Buscando...");
+            if (Activo("CF_Clima")) add(2, codClima >= 0 ? IcClima(codClima) : IcSolNube, ciudad ?? "Clima", climaTemp ?? "...", climaCielo, 0);
+            if (Activo("CF_Dolar")) add(2, IcDolar, "Dólar " + TiposDolar[Math.Max(0, Math.Min(2, AppBandeja.LeerInt("CF_DolarTipo", 0)))].ToLower(), dolar ?? "...", null, 0);
+            if (Activo("CF_Accion")) add(2, IcAccion, Acciones[Math.Max(0, Math.Min(Acciones.Length - 1, AppBandeja.LeerInt("CF_AccionCual", 0)))], accionPrecio ?? "...", accionCambio, accionSube);
+            if (Activo("CF_Btc")) add(2, IcBtc, "Bitcoin", btcPrecio ?? "...", btcCambio, btcSube);
 
             if (Activo("CF_PC"))
             {
-                add("CPU", LeerCpu() + "%");
-                int ram = LeerRam(); if (ram >= 0) add("RAM", ram + "%");
+                add(3, IcCpu, "CPU", LeerCpu() + "%", null, 0);
+                int ram = LeerRam(); if (ram >= 0) add(3, IcRam, "RAM", ram + "%", null, 0);
             }
-            if (Activo("CF_Temp")) add("Temperatura", temp ?? "Midiendo...");
-            if (Activo("CF_Ping")) add("Ping", ping ?? "Midiendo...");
-            if (Activo("CF_Red")) add("Descarga", red ?? "Midiendo...");
+            if (Activo("CF_Temp")) add(3, IcTemp, "Temperatura", temp ?? "...", null, 0);
+            if (Activo("CF_Ping")) add(3, IcPing, "Ping", ping ?? "...", null, 0);
+            if (Activo("CF_Red")) add(3, IcDescarga, "Descarga", red ?? "...", null, 0);
             if (Activo("CF_Notebook"))
             {
                 var ps = SystemInformation.PowerStatus;
                 if ((ps.BatteryChargeStatus & BatteryChargeStatus.NoSystemBattery) == 0 && ps.BatteryLifePercent <= 1)
-                    add("Notebook", Math.Round(ps.BatteryLifePercent * 100) + "%" + (ps.PowerLineStatus == PowerLineStatus.Online ? " · Enchufada" : ""));
-                else add("Notebook", "Sin batería");
+                    add(3, IcNotebook, "Notebook", Math.Round(ps.BatteryLifePercent * 100) + "%", ps.PowerLineStatus == PowerLineStatus.Online ? "enchufada" : null, 0);
+                else add(3, IcNotebook, "Notebook", "Sin batería", null, 0);
             }
         }
         catch (Exception ex) { Registro.Error("Cartel fijo (datos)", ex); }
         return l;
+    }
+
+    // Para las fotos de ejemplo
+    public static void Ejemplo()
+    {
+        ciudad = "Buenos Aires"; climaTemp = "28°"; climaCielo = "Despejado"; codClima = 0; dolar = "$1.690";
+        accionPrecio = "$587,20"; accionCambio = "▲ 0,8%"; accionSube = 1; btcPrecio = "$98.500"; btcCambio = "▼ 1,2%"; btcSube = 2;
+        temp = "48°"; ping = "18 ms"; red = "2,4 MB/s"; tPing = tTemp = tBytes = DateTime.Now.AddHours(1); sinTemp = true;
+        tClima = tDolar = tAccion = tBtc = DateTime.Now.AddHours(1);
     }
 }
 // ---- Ventana principal (dibujada a mano: liviana y con estilo propio) ----
@@ -2823,7 +2877,7 @@ class Interfaz
         }
     }
 
-    const int AltoGrupoCartel = 62, AltoOpcionesCartel = 16 + 3 * 42;
+    const int AltoGrupoCartel = 62, AltoOpcionesCartel = 16 + 4 * 42;
     int AltoDatosCartel { get { return 62 + DatosCartel.Grupos.Length * AltoGrupoCartel; } }
 
     // Pantalla propia: qué datos muestra
@@ -2848,6 +2902,9 @@ class Interfaz
         var ro = new Rectangle(x0, r.Bottom + 10, ancho, AltoOpcionesCartel);
         Panel(g, ro);
         int oy = ro.Y + 12;
+        FilaChips(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), "Estilo", Widgets.Estilos,
+            Math.Max(0, Math.Min(Widgets.Estilos.Length - 1, AppBandeja.LeerInt("CF_Estilo", 1))), op => { AppBandeja.GuardarInt("CF_Estilo", op); if (AlCambiar != null) AlCambiar(); });
+        oy += 42;
         FilaChips(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), "Dólar", DatosCartel.TiposDolar,
             Math.Max(0, Math.Min(2, AppBandeja.LeerInt("CF_DolarTipo", 0))), op => { AppBandeja.GuardarInt("CF_DolarTipo", op); DatosCartel.Refrescar(); if (AlCambiar != null) AlCambiar(); });
         oy += 42;
@@ -5102,15 +5159,19 @@ class CartelFijo : Form
     void Pintar()
     {
         var controles = datos.FindAll(d => d.EsDualSense);
-        var extras = DatosCartel.Filas(datos);
+        int estilo = Math.Max(0, Math.Min(Widgets.Estilos.Length - 1, AppBandeja.LeerInt("CF_Estilo", 1)));
+        var fichas = DatosCartel.Fichas(datos);
+        var extras = new List<KeyValuePair<string, string>>();
+        foreach (var x in fichas) extras.Add(new KeyValuePair<string, string>(x.Etiqueta, x.Valor + (string.IsNullOrEmpty(x.Sub) ? "" : (x.ColorSub != 0 ? "  " : " · ") + x.Sub)));
         var sb = new StringBuilder();
-        foreach (var d in controles) sb.Append(d.Nombre).Append(d.Porcentaje).Append(d.Cargando).Append(d.Lleno).Append('|');
+        sb.Append(estilo).Append('|');
+        foreach (var d in controles) sb.Append(d.Nombre).Append(d.Porcentaje).Append(d.Cargando).Append(d.Lleno).Append(d.Restante).Append('|');
         foreach (var x in extras) sb.Append(x.Key).Append(x.Value).Append('|');
         sb.Append(Screen.FromHandle(GetForegroundWindow()).Bounds);
         string f = sb.ToString();
         if (f == firma) return;
         firma = f;
-        using (var bmp = Dibujar(controles, esc, extras))
+        using (var bmp = estilo == 0 ? Dibujar(controles, esc, extras) : Widgets.Dibujar(estilo, controles, fichas, esc))
         {
             var pant = Screen.FromHandle(GetForegroundWindow()).Bounds;
             int m = (int)(16 * esc);
@@ -5210,6 +5271,327 @@ class CartelFijo : Form
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e) { arriba.Stop(); arriba.Dispose(); base.OnFormClosed(e); }
+}
+
+// ---- Íconos incluidos dentro del programa (dibujos de Font Awesome Free, licencia libre) ----
+// Se guardan como contornos y se dibujan como figuras: se ven iguales en cualquier PC, sin instalar fuentes.
+static class Iconos
+{
+    static Dictionary<int, GraphicsPath> figuras;
+
+    static void Cargar()
+    {
+        figuras = new Dictionary<int, GraphicsPath>();
+        try
+        {
+            using (var s = typeof(Iconos).Assembly.GetManifestResourceStream("iconos.txt"))
+            using (var r = new StreamReader(s))
+            {
+                string linea;
+                while ((linea = r.ReadLine()) != null)
+                {
+                    var p = linea.Split('|');
+                    if (p.Length < 3) continue;
+                    figuras[Convert.ToInt32(p[0], 16)] = Armar(p[2]);
+                }
+            }
+        }
+        catch (Exception ex) { Registro.Error("Íconos", ex); }
+    }
+
+    // Convierte el contorno (M, L, Q, C, Z; Y hacia arriba) en una figura
+    static GraphicsPath Armar(string datos)
+    {
+        var gp = new GraphicsPath(FillMode.Winding);
+        PointF actual = PointF.Empty;
+        foreach (var tok in Regex.Split(datos.Trim(), @"(?=[MLQCZ])"))
+        {
+            if (tok.Length == 0) continue;
+            char op = tok[0];
+            var n = tok.Substring(1).Split(new[] { ' ' }, StringSplitOptions.RemoveEmptyEntries);
+            var pts = new List<PointF>();
+            for (int i = 0; i + 1 < n.Length; i += 2) pts.Add(new PointF(float.Parse(n[i]), -float.Parse(n[i + 1])));
+            switch (op)
+            {
+                case 'M': gp.StartFigure(); actual = pts[0]; break;
+                case 'L': gp.AddLine(actual, pts[0]); actual = pts[0]; break;
+                case 'C': gp.AddBezier(actual, pts[0], pts[1], pts[2]); actual = pts[2]; break;
+                case 'Q':
+                    // Puntos de control seguidos: entre cada par hay un punto implícito sobre la curva
+                    for (int i = 0; i < pts.Count - 1; i++)
+                    {
+                        PointF q = pts[i], fin = i == pts.Count - 2 ? pts[i + 1] : new PointF((pts[i].X + pts[i + 1].X) / 2, (pts[i].Y + pts[i + 1].Y) / 2);
+                        var c1 = new PointF(actual.X + 2f / 3 * (q.X - actual.X), actual.Y + 2f / 3 * (q.Y - actual.Y));
+                        var c2 = new PointF(fin.X + 2f / 3 * (q.X - fin.X), fin.Y + 2f / 3 * (q.Y - fin.Y));
+                        gp.AddBezier(actual, c1, c2, fin); actual = fin;
+                    }
+                    if (pts.Count == 1) { gp.AddLine(actual, pts[0]); actual = pts[0]; }
+                    break;
+                case 'Z': gp.CloseFigure(); break;
+            }
+        }
+        return gp;
+    }
+
+    // Dibuja el ícono centrado en el rectángulo, con su lado más largo = px
+    public static void Dibujar(Graphics g, string ic, float px, Color c, RectangleF r)
+    {
+        if (figuras == null) Cargar();
+        GraphicsPath f;
+        if (string.IsNullOrEmpty(ic) || !figuras.TryGetValue(ic[0], out f)) return;
+        var b = f.GetBounds();
+        if (b.Width <= 0 || b.Height <= 0) return;
+        float esc = px / Math.Max(b.Width, b.Height);
+        var estado = g.Save();
+        g.TranslateTransform(r.X + r.Width / 2, r.Y + r.Height / 2);
+        g.ScaleTransform(esc, esc);
+        g.TranslateTransform(-(b.X + b.Width / 2), -(b.Y + b.Height / 2));
+        using (var br = new SolidBrush(c)) g.FillPath(br, f);
+        g.Restore(estado);
+    }
+}
+
+// ---- Estilos de "mini widgets" para la batería sobre el juego ----
+static class Widgets
+{
+    public static readonly string[] Estilos = { "Lista", "Tarjetas", "Cristal", "Píldoras" };
+    public static readonly Color[] Acentos = { Color.FromArgb(90, 150, 250), Color.FromArgb(175, 125, 255), Color.FromArgb(40, 205, 175), Color.FromArgb(255, 160, 60) };
+    static readonly Color Verde = Color.FromArgb(63, 200, 90), Rojo = Color.FromArgb(240, 82, 82);
+
+    static Color ColorBateria(Dispositivo d)
+    {
+        bool baja = !d.Cargando && !d.Lleno && d.Porcentaje < 20;
+        return baja ? Rojo : (d.Cargando || d.Lleno) ? Verde : Color.FromArgb(90, 150, 250);
+    }
+    static string SubBateria(Dispositivo d)
+    {
+        return d.Lleno ? "Carga completa" : d.Cargando ? "Cargando" : string.IsNullOrEmpty(d.Restante) ? "En uso" : d.Restante.Replace("Quedan ", "Quedan ");
+    }
+
+    // Texto que se achica solo si no entra
+    static void TextoAjustado(Graphics g, string s, float tam, float min, FontStyle estilo, Color c, RectangleF r, StringAlignment al)
+    {
+        if (string.IsNullOrEmpty(s)) return;
+        float t = tam;
+        Font f = null;
+        try
+        {
+            while (true)
+            {
+                if (f != null) f.Dispose();
+                f = new Font("Segoe UI", t, estilo, GraphicsUnit.Pixel);
+                if (g.MeasureString(s, f).Width <= r.Width + 2 || t <= min) break;
+                t -= 1;
+            }
+            using (var b = new SolidBrush(c))
+            using (var sf = new StringFormat { Alignment = al, LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+                g.DrawString(s, f, b, r, sf);
+        }
+        finally { if (f != null) f.Dispose(); }
+    }
+
+    static void Icono(Graphics g, string ic, float px, Color c, RectangleF r) { Iconos.Dibujar(g, ic, px, c, r); }
+
+    static void Fondo(Graphics g, RectangleF r, float radio, Color acento, bool cristal)
+    {
+        using (var p = Dibujo.Redondeado(r, radio))
+        {
+            if (cristal)
+            {
+                using (var b = new LinearGradientBrush(r, Color.FromArgb(150, acento), Color.FromArgb(215, 18, 18, 24), LinearGradientMode.Horizontal))
+                { var bl = new Blend { Positions = new[] { 0f, .45f, 1f }, Factors = new[] { 0f, .85f, 1f } }; b.Blend = bl; g.FillPath(b, p); }
+                using (var pen = new Pen(Color.FromArgb(110, acento), 1.2f)) g.DrawPath(pen, p);
+            }
+            else
+            {
+                using (var b = new SolidBrush(Color.FromArgb(228, 22, 22, 28))) g.FillPath(b, p);
+                using (var pen = new Pen(Color.FromArgb(55, 255, 255, 255))) g.DrawPath(pen, p);
+            }
+        }
+    }
+
+    static Bitmap Lienzo(int w, int h, float esc, out Graphics g)
+    {
+        var bmp = new Bitmap(Math.Max(1, (int)(w * esc)), Math.Max(1, (int)(h * esc)), System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+        g = Graphics.FromImage(bmp);
+        g.ScaleTransform(esc, esc);
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        g.Clear(Color.Transparent);
+        return bmp;
+    }
+
+    public static Bitmap Dibujar(int estilo, List<Dispositivo> controles, List<DatosCartel.Ficha> fichas, float esc)
+    {
+        if (estilo == 2) return Cristal(controles, fichas, esc);
+        if (estilo == 3) return Pildoras(controles, fichas, esc);
+        return Tarjetas(controles, fichas, esc);
+    }
+
+    // ---- 1) Tarjetas: cuadraditos de a dos, como widgets del celular ----
+    static Bitmap Tarjetas(List<Dispositivo> controles, List<DatosCartel.Ficha> fichas, float esc)
+    {
+        const int W = 240, gap = 6, alto = 76, altoBat = 66;
+        int cw = (W - gap) / 2;
+        int filas = (fichas.Count + 1) / 2;
+        int nb = Math.Max(1, controles.Count);
+        int H = nb * (altoBat + gap) + filas * (alto + gap) - gap + 2;
+        Graphics g; var bmp = Lienzo(W + 2, H, esc, out g);
+        using (g)
+        {
+            float y = 1;
+            if (controles.Count == 0) { Fondo(g, new RectangleF(1, y, W, altoBat), 14, Color.Gray, false); TextoAjustado(g, "DualSense no conectado", 14, 11, FontStyle.Bold, Color.FromArgb(200, 200, 206), new RectangleF(16, y, W - 30, altoBat), StringAlignment.Near); y += altoBat + gap; }
+            foreach (var d in controles)
+            {
+                var r = new RectangleF(1, y, W, altoBat);
+                Color c = ColorBateria(d);
+                Fondo(g, r, 14, c, false);
+                // Pila grande con su color
+                var ri = new RectangleF(r.X + 12, r.Y + 13, 40, 40);
+                using (var p = Dibujo.Redondeado(ri, 11)) using (var b = new SolidBrush(Color.FromArgb(50, c))) g.FillPath(b, p);
+                Icono(g, d.Cargando && !d.Lleno ? DatosCartel.IcRayo : DatosCartel.IcBateria(d.Porcentaje), d.Cargando && !d.Lleno ? 18 : 24, c, ri);
+                TextoAjustado(g, d.Nombre, 13, 10, FontStyle.Bold, Color.White, new RectangleF(r.X + 62, r.Y + 12, 100, 20), StringAlignment.Near);
+                TextoAjustado(g, SubBateria(d), 11, 9, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(r.X + 62, r.Y + 33, r.Right - 86 - (r.X + 62), 20), StringAlignment.Near);
+                TextoAjustado(g, d.Porcentaje + "%", 24, 16, FontStyle.Bold, Color.White, new RectangleF(r.Right - 80, r.Y + 8, 68, 34), StringAlignment.Far);
+                // barrita
+                var pista = new RectangleF(r.Right - 80, r.Y + 44, 68, 5);
+                using (var p = Dibujo.Redondeado(pista, 2.5f)) using (var b = new SolidBrush(Color.FromArgb(55, 255, 255, 255))) g.FillPath(b, p);
+                using (var p = Dibujo.Redondeado(new RectangleF(pista.X, pista.Y, Math.Max(5, pista.Width * d.Porcentaje / 100f), 5), 2.5f)) using (var b = new SolidBrush(c)) g.FillPath(b, p);
+                y += altoBat + gap;
+            }
+            for (int i = 0; i < fichas.Count; i++)
+            {
+                var f = fichas[i];
+                bool sola = i == fichas.Count - 1 && fichas.Count % 2 == 1;
+                float x = 1 + (i % 2) * (cw + gap);
+                var r = new RectangleF(x, y, sola ? W : cw, alto);
+                Color a = Acentos[f.Grupo];
+                Fondo(g, r, 14, a, false);
+                var ri = new RectangleF(r.X + 10, r.Y + 10, 26, 26);
+                using (var p = Dibujo.Redondeado(ri, 8)) using (var b = new SolidBrush(Color.FromArgb(55, a))) g.FillPath(b, p);
+                Icono(g, f.Icono, 12, a, ri);
+                TextoAjustado(g, f.Etiqueta, 11, 9, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(r.X + 42, r.Y + 13, r.Width - 50, 20), StringAlignment.Near);
+                bool conSub = !string.IsNullOrEmpty(f.Sub);
+                TextoAjustado(g, f.Valor, 18, 11, FontStyle.Bold, Color.White, new RectangleF(r.X + 10, r.Y + 38, r.Width - 20 - (conSub && sola ? 90 : 0), 24), StringAlignment.Near);
+                if (conSub)
+                {
+                    Color cs = f.ColorSub == 1 ? Verde : f.ColorSub == 2 ? Rojo : Color.FromArgb(150, 150, 162);
+                    if (sola) TextoAjustado(g, f.Sub, 12, 9, FontStyle.Bold, cs, new RectangleF(r.Right - 100, r.Y + 38, 90, 24), StringAlignment.Far);
+                    else TextoAjustado(g, f.Sub, 10, 8, f.ColorSub != 0 ? FontStyle.Bold : FontStyle.Regular, cs, new RectangleF(r.X + 10, r.Y + 59, r.Width - 20, 14), StringAlignment.Near);
+                }
+                if (i % 2 == 1 || sola) y += alto + gap;
+            }
+        }
+        return bmp;
+    }
+
+    // ---- 2) Cristal: filas anchas con un brillo del color de cada tipo ----
+    static Bitmap Cristal(List<Dispositivo> controles, List<DatosCartel.Ficha> fichas, float esc)
+    {
+        const int W = 240, gap = 5, alto = 46, altoBat = 58;
+        int nb = Math.Max(1, controles.Count);
+        int H = nb * (altoBat + gap) + fichas.Count * (alto + gap) - gap + 2;
+        Graphics g; var bmp = Lienzo(W + 2, H, esc, out g);
+        using (g)
+        {
+            float y = 1;
+            if (controles.Count == 0) { Fondo(g, new RectangleF(1, y, W, altoBat), 23, Color.Gray, true); TextoAjustado(g, "DualSense no conectado", 14, 11, FontStyle.Bold, Color.White, new RectangleF(20, y, W - 30, altoBat), StringAlignment.Near); y += altoBat + gap; }
+            foreach (var d in controles)
+            {
+                var r = new RectangleF(1, y, W, altoBat);
+                Color c = ColorBateria(d);
+                Fondo(g, r, altoBat / 2f, c, true);
+                var ri = new RectangleF(r.X + 9, r.Y + 9, 40, 40);
+                using (var b = new SolidBrush(Color.FromArgb(235, 20, 20, 26))) g.FillEllipse(b, ri);
+                using (var pen = new Pen(c, 2)) g.DrawEllipse(pen, ri);
+                Icono(g, d.Cargando && !d.Lleno ? DatosCartel.IcRayo : DatosCartel.IcBateria(d.Porcentaje), d.Cargando && !d.Lleno ? 16 : 22, c, ri);
+                TextoAjustado(g, d.Nombre, 13, 10, FontStyle.Bold, Color.White, new RectangleF(r.X + 58, r.Y + 9, 100, 20), StringAlignment.Near);
+                TextoAjustado(g, SubBateria(d), 11, 9, FontStyle.Regular, Color.FromArgb(200, 200, 210), new RectangleF(r.X + 58, r.Y + 29, 110, 20), StringAlignment.Near);
+                TextoAjustado(g, d.Porcentaje + "%", 22, 15, FontStyle.Bold, Color.White, new RectangleF(r.Right - 82, r.Y, 66, altoBat), StringAlignment.Far);
+                y += altoBat + gap;
+            }
+            foreach (var f in fichas)
+            {
+                var r = new RectangleF(1, y, W, alto);
+                Color a = Acentos[f.Grupo];
+                Fondo(g, r, alto / 2f, a, true);
+                var ri = new RectangleF(r.X + 7, r.Y + 7, 32, 32);
+                using (var b = new SolidBrush(Color.FromArgb(235, 20, 20, 26))) g.FillEllipse(b, ri);
+                Icono(g, f.Icono, 13, a, ri);
+                TextoAjustado(g, f.Etiqueta, 12, 9, FontStyle.Regular, Color.FromArgb(215, 215, 225), new RectangleF(r.X + 47, r.Y, 96, alto), StringAlignment.Near);
+                bool conSub = !string.IsNullOrEmpty(f.Sub);
+                if (conSub)
+                {
+                    Color cs = f.ColorSub == 1 ? Verde : f.ColorSub == 2 ? Rojo : Color.FromArgb(160, 160, 172);
+                    TextoAjustado(g, f.Valor, 15, 10, FontStyle.Bold, Color.White, new RectangleF(r.X + 140, r.Y + 5, W - 140 - 16, 20), StringAlignment.Far);
+                    TextoAjustado(g, f.Sub, 10, 8, f.ColorSub != 0 ? FontStyle.Bold : FontStyle.Regular, cs, new RectangleF(r.X + 140, r.Y + 24, W - 140 - 16, 16), StringAlignment.Far);
+                }
+                else TextoAjustado(g, f.Valor, 15, 10, FontStyle.Bold, Color.White, new RectangleF(r.X + 140, r.Y, W - 140 - 16, alto), StringAlignment.Far);
+                y += alto + gap;
+            }
+        }
+        return bmp;
+    }
+
+    // ---- 3) Píldoras: una barrita horizontal arriba, mínima, para no tapar el juego ----
+    static Bitmap Pildoras(List<Dispositivo> controles, List<DatosCartel.Ficha> fichas, float esc)
+    {
+        const int maxW = 470, alto = 34, gap = 6;
+        // Medir cada píldora
+        var piezas = new List<Tuple<string, Color, string, string, Color>>();   // ícono, color, valor, sub, color sub
+        foreach (var d in controles) piezas.Add(Tuple.Create(d.Cargando && !d.Lleno ? DatosCartel.IcRayo : DatosCartel.IcBateria(d.Porcentaje), ColorBateria(d), d.Porcentaje + "%", (string)null, Color.Empty));
+        if (controles.Count == 0) piezas.Add(Tuple.Create(DatosCartel.IcBateria(0), Color.Gray, "Sin control", (string)null, Color.Empty));
+        foreach (var f in fichas)
+            piezas.Add(Tuple.Create(f.Icono, Acentos[f.Grupo], f.Valor, f.ColorSub != 0 ? f.Sub : null, f.ColorSub == 1 ? Verde : Rojo));
+        var anchos = new List<float>();
+        using (var tmp = new Bitmap(1, 1)) using (var gm = Graphics.FromImage(tmp))
+        using (var fv = new Font("Segoe UI", 13, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var fs = new Font("Segoe UI", 11, FontStyle.Bold, GraphicsUnit.Pixel))
+            foreach (var p in piezas) anchos.Add(36 + gm.MeasureString(p.Item3, fv).Width + (p.Item4 != null ? gm.MeasureString(p.Item4, fs).Width + 4 : 0) + 8);
+        // Repartir en filas, alineadas a la derecha (el cartel va arriba a la derecha)
+        var filas = new List<List<int>>(); var actual = new List<int>(); float usado = 0;
+        for (int i = 0; i < piezas.Count; i++)
+        {
+            if (actual.Count > 0 && usado + gap + anchos[i] > maxW) { filas.Add(actual); actual = new List<int>(); usado = 0; }
+            usado += (actual.Count > 0 ? gap : 0) + anchos[i]; actual.Add(i);
+        }
+        if (actual.Count > 0) filas.Add(actual);
+        float W = 0;
+        foreach (var fl in filas) { float w = -gap; foreach (int i in fl) w += anchos[i] + gap; W = Math.Max(W, w); }
+        int H = filas.Count * (alto + gap) - gap + 2;
+        Graphics g; var bmp = Lienzo((int)W + 3, H, esc, out g);
+        using (g)
+        using (var fv = new Font("Segoe UI", 13, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var fs = new Font("Segoe UI", 11, FontStyle.Bold, GraphicsUnit.Pixel))
+        {
+            float y = 1;
+            foreach (var fl in filas)
+            {
+                float w = -gap; foreach (int i in fl) w += anchos[i] + gap;
+                float x = 1 + W - w;
+                foreach (int i in fl)
+                {
+                    var p = piezas[i];
+                    var r = new RectangleF(x, y, anchos[i], alto);
+                    using (var path = Dibujo.Redondeado(r, alto / 2f))
+                    {
+                        using (var b = new SolidBrush(Color.FromArgb(228, 22, 22, 28))) g.FillPath(b, path);
+                        using (var pen = new Pen(Color.FromArgb(120, p.Item2), 1.2f)) g.DrawPath(pen, path);
+                    }
+                    var ri = new RectangleF(r.X + 5, r.Y + 5, 24, 24);
+                    using (var b = new SolidBrush(Color.FromArgb(60, p.Item2))) g.FillEllipse(b, ri);
+                    Icono(g, p.Item1, p.Item1 == DatosCartel.IcRayo || p.Item1.Length == 0 || p.Item1[0] < '\uF240' || p.Item1[0] > '\uF244' ? 11 : 15, p.Item2, ri);
+                    float tx = r.X + 34;
+                    using (var b = new SolidBrush(Color.White)) g.DrawString(p.Item3, fv, b, tx, r.Y + 8);
+                    if (p.Item4 != null)
+                        using (var b = new SolidBrush(p.Item5)) g.DrawString(p.Item4, fs, b, tx + g.MeasureString(p.Item3, fv).Width + 2, r.Y + 10);
+                    x += anchos[i] + gap;
+                }
+                y += alto + gap;
+            }
+        }
+        return bmp;
+    }
 }
 // ---- Micrófono de la PC: silenciar / activar el micrófono predeterminado ----
 static class Microfono
@@ -5887,7 +6269,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "2.9.5";
+    public const string Version = "2.9.6";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6051,9 +6433,15 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "La batería sobre el juego ahora se ve como mini widgets, con íconos y colores.",
+            "Cuatro estilos a elección: Lista, Tarjetas, Cristal y Píldoras.",
+            "Cada tipo de dato tiene su color: básicos, juego, internet y PC.",
+            "El estilo se elige en Configuración → Avisos → Elegir datos."
+        },
         new[] {
             "Batería sobre el juego: pantalla propia para elegir qué datos muestra.",
             "Nuevos: fecha, total jugado hoy, cronómetro de la partida y próxima pausa.",
