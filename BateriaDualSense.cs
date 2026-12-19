@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("2.9.6.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.0.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -2064,12 +2064,9 @@ class Interfaz
     static readonly string[][] Indice =
     {
         new[] { "Iniciar con Windows", "0", "arranque inicio encender automatico" },
-        new[] { "Atajo Ctrl+Alt+B: batería fija encima del juego", "0", "teclado atajo cartel fijo overlay" },
-        new[] { "Batería sobre el juego", "1", "cartel fijo hora cpu ram juego datos overlay" },
         new[] { "Botón de silencio del control = micrófono de la PC", "0", "mute mic microfono discord silenciar" },
         new[] { "Apagado automático (Bluetooth)", "0", "apagar quieto minutos inactivo" },
         new[] { "Al terminar de cargar (solo la próxima vez)", "0", "suspender apagar pc noche cargado" },
-        new[] { "Bluetooth de Windows", "0", "emparejar conectar configuracion" },
         new[] { "Batería baja (al 20% y al 10%)", "1", "aviso cartel poca bateria" },
         new[] { "Vibrar el control cuando avisa batería baja", "1", "vibracion aviso" },
         new[] { "Recordar cargarlo al abrir un juego (menos de 30%)", "1", "recordatorio juego" },
@@ -2078,18 +2075,21 @@ class Interfaz
         new[] { "Carga lenta (cable o cargador con problemas)", "1", "cable cargador lento" },
         new[] { "Pausa para descansar", "1", "descanso horas jugando tiempo" },
         new[] { "Sonido de los avisos", "1", "sonar ruido audio" },
-        new[] { "Tema", "2", "oscuro claro color apariencia" },
-        new[] { "Animación de carga", "2", "energia aura liquido combo" },
-        new[] { "Modo noche: luz del control tenue", "2", "noche horario brillo luz" },
-        new[] { "Colores del ícono", "2", "icono barra amarillo rojo verde porcentaje" },
-        new[] { "Panel rápido con PS + Options", "3", "panel menu control" },
-        new[] { "Activar los demás atajos", "3", "volumen musica captura cancion atajos" },
+        new[] { "Qué datos muestra", "2", "bateria sobre el juego cartel fijo widgets hora clima dolar accion bitcoin cpu ram ping overlay" },
+        new[] { "Atajo Ctrl+Alt+B: mostrar u ocultar", "2", "teclado atajo cartel fijo overlay" },
+        new[] { "Estilo", "2", "widgets tarjetas cristal pildoras lista" },
+        new[] { "Tema", "3", "oscuro claro color apariencia playstation" },
+        new[] { "Animación de carga", "3", "energia aura liquido combo" },
+        new[] { "Modo noche: luz del control tenue", "3", "noche horario brillo luz" },
+        new[] { "Colores del ícono", "3", "icono barra amarillo rojo verde porcentaje" },
+        new[] { "Panel rápido con PS + Options", "4", "panel menu control atajos" },
+        new[] { "Activar los demás atajos", "4", "volumen musica captura cancion atajos" },
         new[] { "Perfiles", "4", "perfil competitivo combinaciones" },
         new[] { "Copia de seguridad", "5", "backup guardar restaurar datos" },
         new[] { "Actualizaciones", "5", "version nueva actualizar" },
         new[] { "Novedades", "5", "notas version cambios nuevo patch" },
     };
-    static readonly string[] NombresPestanas = { "General", "Avisos", "Apariencia", "Atajos", "Perfiles", "Datos" };
+    static readonly string[] NombresPestanas = { "General", "Avisos", "En el juego", "Apariencia", "Control", "Datos" };
 
     static string SinAcentos(string s)
     {
@@ -2146,12 +2146,14 @@ class Interfaz
         CAzul = Color.FromArgb(76, 141, 246);
         if (!claro)
         {
-            CFondo = Color.FromArgb(28, 28, 30); CMenu = Color.FromArgb(34, 34, 37); CTarjeta = Color.FromArgb(43, 43, 47);
-            CBorde = Color.FromArgb(58, 58, 63); CSel = Color.FromArgb(52, 52, 57); CHover = Color.FromArgb(44, 44, 48);
-            CTexto = Color.FromArgb(240, 240, 242); CGris = Color.FromArgb(160, 160, 168); CCaja = Color.FromArgb(54, 54, 59);
-            CPista = Color.FromArgb(70, 70, 76); CBordeBoton = Color.FromArgb(82, 82, 88); CBordeHover = Color.FromArgb(95, 95, 102);
-            CGuia = Color.FromArgb(60, 60, 66); CRojo = Color.FromArgb(240, 82, 82); CVerde = Color.FromArgb(63, 185, 80);
-            CAmarillo = Color.FromArgb(240, 180, 0);
+            // Estilo PlayStation: azul noche, brillos suaves y detalles en blanco
+            CAzul = Color.FromArgb(0, 112, 235);
+            CFondo = Color.FromArgb(9, 14, 32); CMenu = Color.FromArgb(7, 11, 26); CTarjeta = Color.FromArgb(19, 29, 58);
+            CBorde = Color.FromArgb(36, 52, 94); CSel = Color.FromArgb(30, 47, 92); CHover = Color.FromArgb(25, 38, 76);
+            CTexto = Color.FromArgb(246, 248, 255); CGris = Color.FromArgb(148, 162, 196); CCaja = Color.FromArgb(25, 38, 74);
+            CPista = Color.FromArgb(38, 54, 98); CBordeBoton = Color.FromArgb(58, 78, 130); CBordeHover = Color.FromArgb(110, 140, 210);
+            CGuia = Color.FromArgb(32, 46, 84); CRojo = Color.FromArgb(255, 86, 96); CVerde = Color.FromArgb(52, 210, 120);
+            CAmarillo = Color.FromArgb(255, 190, 40);
         }
         else
         {
@@ -2181,13 +2183,22 @@ class Interfaz
         return "Segoe UI Symbol";
     }
 
-    static readonly string[] Titulos = { "Todos los dispositivos", "Controles", "Auriculares", "Teclados", "Mouse", "Otros dispositivos", "Configuración", "Agregar dispositivo", "Control", "Prueba del control", "Horas de juego", "Botones más usados", "Estadísticas de carga", "Alcance del Bluetooth", "Batería sobre el juego" };
-    static readonly string[] Glifos = { "", "", "", "", "", "", "", "\uE710", "\uE7FC", "\uE7FC", "\uE768", "\uE7FC", "\uE7FC", "\uE7FC", "\uE7FC" };
+    static readonly string[] Titulos = { "Dispositivos", "Controles", "Auriculares", "Teclados", "Mouse", "Otros dispositivos", "Configuración", "Agregar dispositivo", "Control", "Prueba del control", "Horas de juego", "Botones más usados", "Estadísticas de carga", "Alcance del Bluetooth", "Batería sobre el juego" };
+    // Íconos de cada sección (dibujos incluidos en el programa)
+    static readonly string[] Glifos = { "\uF11B", "\uF11B", "\uF025", "\uF11C", "\uF8CC", "\uF1E6", "\uF013", "\uF067", "\uF11B", "\uF11B", "\uF017", "\uF25A", "\uF0E7", "\uF012", "\uF009" };
     static readonly string[] Tipos = { "Dispositivo", "Control", "Auriculares", "Teclado", "Mouse", "Dispositivo" };
+
+    static int AltoUltimasCargas(int n) { return n == 0 ? 80 : 46 + Math.Min(5, n) * 32 + 8; }
+    const int AltoGrupo = 26;
+    bool SinTipo;
+    static readonly string[] NombresGrupo = { "Otros", "Controles", "Auriculares", "Teclados", "Mouse", "Otros dispositivos" };
+    static readonly Font FGrupo = F(11.5f, FontStyle.Bold);
+    static bool HayVariosTipos(List<Dispositivo> l) { return l.Select(x => x.Categoria).Distinct().Count() > 1; }
 
     public List<Dispositivo> Visibles()
     {
-        if (Categoria == Cat.Todos) return Datos;
+        // Ordenados por tipo: primero los controles, después auriculares, teclados...
+        if (Categoria == Cat.Todos) return Datos.OrderBy(x => x.Categoria == Cat.Todos ? 9 : x.Categoria).ToList();
         return Datos.FindAll(d => d.Categoria == Categoria);
     }
 
@@ -2196,7 +2207,7 @@ class Interfaz
         if (Categoria == Cat.Config && Busqueda.Length > 0) return Arriba + 56 + Math.Max(1, Math.Min(8, Resultados().Count)) * 46 + 24;
         if (Categoria == Cat.Config)
         {
-            int[] altos = { 160 + 10 + 88 + 10 + 88 + 10 + AltoFila, 64 + 6 * 36 + 10 + 46 + 44 + 10 + AltoCartel, AltoApariencia, 64 + 72 + 8 * 34 + 14, AltoPerfiles(), 96 + 10 + 96 + 10 + AltoNovedades() };
+            int[] altos = { 124 + 10 + 88 + 10 + 88, 64 + 6 * 36 + 10 + 46 + 44, AltoCartelTab, AltoApariencia, AltoAtajos + 10 + AltoPerfiles(), 96 + 10 + 96 + 10 + AltoNovedades() };
             return Arriba + 48 + altos[PestanaConfig] + 24;
         }
         if (Categoria == Cat.Juegos)
@@ -2206,32 +2217,39 @@ class Interfaz
         }
         if (Categoria == Cat.Detalle) return Arriba + 94 + 186 + 200 + AltoFila + 24;
         if (Categoria == Cat.Botones) return Arriba + 64 + 10 + 320 + 24;
-        if (Categoria == Cat.Cartel) return Arriba + AltoDatosCartel + 10 + AltoOpcionesCartel + 24;
-        if (Categoria == Cat.Cargas) return Arriba + 94 + 136 + 10 + 46 + 5 * 32 + 10 + 24;
+        if (Categoria == Cat.Cargas) { var dc = DispositivoDetalle(); return Arriba + 94 + 136 + 10 + AltoUltimasCargas(dc == null ? 0 : Cargas.De(dc.Clave).Count) + 24; }
         if (Categoria == Cat.Alcance) return Arriba + 94 + 230 + 10 + 64 + 24;
         if (Categoria == Cat.Prueba) return Arriba + 190 + 10 + 74 + 10 + 120 + 10 + 74 + 24;
         if (Categoria == Cat.Agregar) return Arriba + 96 + 22 + Math.Max(Encontrados.Count, 1) * (AltoFila + Separacion) + 24;
-        return Arriba + Math.Max(Visibles().Count, 1) * (AltoTarjeta + Separacion) + 24;
+        var vis = Visibles();
+        int grupos = Categoria == Cat.Todos && HayVariosTipos(vis) ? vis.Select(x => x.Categoria).Distinct().Count() : 0;
+        return Arriba + Math.Max(vis.Count, 1) * (AltoTarjeta + Separacion) + grupos * AltoGrupo + 24;
     }
 
     public void Pintar(Graphics g, int W, int H)
     {
         Zonas.Clear();
         ZonasAnimadas.Clear();
+        if (Categoria == Cat.Cartel) { Categoria = Cat.Config; PestanaConfig = 2; }   // ahora es una pestaña de Configuración
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
         g.Clear(CFondo);
+        if (!Claro) FondoPS(g, W, H);
 
         // --- Menú lateral ---
-        using (var b = new SolidBrush(CMenu)) g.FillRectangle(b, 0, 0, AnchoMenu, H);
-        using (var p = new Pen(CBorde)) g.DrawLine(p, AnchoMenu, 0, AnchoMenu, H);
-        Texto(g, "Batería de dispositivos", FTituloApp, CTexto, new Rectangle(20, 18, AnchoMenu - 30, 22), false);
+        using (var b = new SolidBrush(Claro ? CMenu : Color.FromArgb(170, CMenu))) g.FillRectangle(b, 0, 0, AnchoMenu, H);
+        using (var p = new Pen(Claro ? CBorde : Color.FromArgb(70, CBorde))) g.DrawLine(p, AnchoMenu, 0, AnchoMenu, H);
+        // Marca: ícono del control + nombre
+        var marca = new Rectangle(18, 16, 28, 28);
+        using (var path = Dibujo.Redondeado(marca, 8)) using (var b = new SolidBrush(CAzul)) g.FillPath(b, path);
+        Iconos.Dibujar(g, "\uF11B", 15, Color.White, marca);
+        Texto(g, "Batería DualSense", FTituloApp, CTexto, new Rectangle(54, 16, AnchoMenu - 60, 28), false);
 
-        int y = 60;
-        for (int c = Cat.Todos; c <= Cat.Otros; c++) { ItemMenu(g, c, y); y += 40; }
-        using (var p = new Pen(CBorde)) g.DrawLine(p, 20, y + 3, AnchoMenu - 20, y + 3);
-        ItemMenu(g, Cat.Juegos, y + 10);
-        ItemMenu(g, Cat.Config, H - 54);
+        // Menú simple: solo tres secciones
+        int y = 70;
+        ItemMenu(g, Cat.Todos, y); y += 42;
+        ItemMenu(g, Cat.Juegos, y); y += 42;
+        ItemMenu(g, Cat.Config, y);
 
         // --- Contenido ---
         int x0 = AnchoMenu + 28, ancho = W - x0 - 28;
@@ -2245,12 +2263,11 @@ class Interfaz
         if (Categoria == Cat.Juegos) { PintarJuegos(g, x0, ancho); return; }
         if (Categoria == Cat.Botones) { PintarBotones(g, x0, ancho, det); return; }
         if (Categoria == Cat.Cargas) { PintarCargas(g, x0, ancho, det); return; }
-        if (Categoria == Cat.Cartel) { PintarCartel(g, x0, ancho); return; }
         if (Categoria == Cat.Alcance) { PintarAlcance(g, x0, ancho, det); return; }
         if (Categoria == Cat.Agregar) { PintarAgregar(g, x0, ancho); return; }
 
         // Botón de arriba a la derecha, como en la referencia
-        Boton(g, new Rectangle(x0 + ancho - 112, 22, 112, 34), "+  Agregar", false, true,
+        Boton(g, new Rectangle(x0 + ancho - 112, 22, 112, 34), "Agregar", "\uF067", false, true,
             () => { Categoria = Cat.Agregar; if (AlCambiar != null) AlCambiar(); });
         PildoraBT(g, new Rectangle(x0 + ancho - 112 - 10 - AnchoPildora, 22, AnchoPildora, 34));
 
@@ -2267,8 +2284,18 @@ class Interfaz
         }
         y = Arriba;
         Rectangle botonMenu = Rectangle.Empty; Dispositivo dm = null;
+        bool agrupar = Categoria == Cat.Todos && HayVariosTipos(lista);
+        SinTipo = agrupar;   // el título del grupo ya dice el tipo
+        int tipoAnterior = -1;
         foreach (var d in lista)
         {
+            if (agrupar && d.Categoria != tipoAnterior)
+            {
+                // Título de cada grupo: CONTROLES, AURICULARES...
+                Texto(g, NombresGrupo[d.Categoria].ToUpper(), FGrupo, CGris, new Rectangle(x0 + 4, y, ancho, AltoGrupo - 6), false);
+                y += AltoGrupo;
+                tipoAnterior = d.Categoria;
+            }
             var rt = new Rectangle(x0, y, ancho, AltoTarjeta);
             Tarjeta(g, d, rt);
             if (MenuDe != null && ClaveMenu(d) == MenuDe) { dm = d; botonMenu = BotonOpciones(rt); }
@@ -2288,14 +2315,14 @@ class Interfaz
         int est = RadioBT.Estado; bool cambiando = RadioBT.Cambiando;
         bool usable = est >= 0 && !cambiando;
         bool hover = usable && r.Contains(Mouse);
-        using (var path = Dibujo.Redondeado(r, 6))
+        using (var path = Dibujo.Redondeado(r, Redondez(r)))
         {
             using (var b = new SolidBrush(hover ? CSel : CTarjeta)) g.FillPath(b, path);
             using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
         }
         bool on = est == 1;
         Color col = on ? CAzul : CGris;
-        Texto(g, "\uE702", FIcoMenu, col, new Rectangle(r.X + 9, r.Y, 18, r.Height), true);
+        Iconos.Dibujar(g, "\uF294", 15, col, new RectangleF(r.X + 9, r.Y, 18, r.Height));
         string txt = est == -1 ? "Sin Bluetooth" : est == -2 ? "Bluetooth" : cambiando ? (on ? "Encendiendo..." : "Apagando...") : on ? "Encendido" : "Apagado";
         Texto(g, txt, FMenu, est < 0 ? CGris : CTexto, new Rectangle(r.X + 32, r.Y, r.Width - 32 - 52, r.Height), false);
         if (est != -1)
@@ -2316,7 +2343,7 @@ class Interfaz
         if (d.Desconectado) items.Add(new KeyValuePair<string, int>("Quitar de la lista", 5));
         else if (d.EsDualSense)
         {
-            items.Add(new KeyValuePair<string, int>("Buscar el control", 0));
+            items.Add(new KeyValuePair<string, int>("Encontrar el control", 0));
             items.Add(new KeyValuePair<string, int>(bt ? "Apagar el control" : "Apagar (solo por Bluetooth)", bt ? 1 : 101));
             items.Add(new KeyValuePair<string, int>("Ver detalles", 2));
         }
@@ -2349,7 +2376,7 @@ class Interfaz
             int antes = Zonas.Count;
             Boton(g, bc, "Cancelar", false, true, () => { MenuConfirmar = false; if (AlCambiar != null) AlCambiar(); });
             bool hq = bq.Contains(Mouse);
-            using (var path = Dibujo.Redondeado(bq, 6)) using (var b = new SolidBrush(hq ? Color.FromArgb(255, 110, 110) : CRojo)) g.FillPath(b, path);
+            using (var path = Dibujo.Redondeado(bq, Redondez(bq))) using (var b = new SolidBrush(hq ? Color.FromArgb(255, 110, 110) : CRojo)) g.FillPath(b, path);
             Texto(g, "Quitar", FBoton, Color.White, bq, true);
             var dq = d;
             Zonas.RemoveRange(antes, Zonas.Count - antes);
@@ -2369,9 +2396,9 @@ class Interfaz
                 var ri = new Rectangle(rm.X + 6, yy, rm.Width - 12, altoItem);
                 bool activo = it.Value < 100, hov = activo && ri.Contains(Mouse);
                 if (hov) using (var path = Dibujo.Redondeado(ri, 6)) using (var b = new SolidBrush(CHover)) g.FillPath(b, path);
-                string glifo = it.Value == 0 ? "\uE7F4" : it.Value == 1 || it.Value == 101 ? "\uE7E8" : it.Value == 2 ? "\uE946" : it.Value == 4 ? "\uE74D" : it.Value == 5 ? "\uE711" : "\uE8CD";
+                string glifo = it.Value == 0 ? "\uF601" : it.Value == 1 || it.Value == 101 ? "\uF011" : it.Value == 2 ? "\uF05A" : it.Value == 4 ? "\uF1F8" : it.Value == 5 ? "\uF00D" : "\uF127";
                 Color c = !activo ? CGris : it.Value == 4 ? CRojo : CTexto;
-                Texto(g, glifo, FIcoMenu, c, new Rectangle(ri.X + 10, ri.Y, 20, ri.Height), true);
+                Iconos.Dibujar(g, glifo, 14, c, new RectangleF(ri.X + 10, ri.Y, 20, ri.Height));
                 Texto(g, it.Key, FMenu, c, new Rectangle(ri.X + 40, ri.Y, ri.Width - 46, ri.Height), false);
                 if (activo)
                 {
@@ -2395,17 +2422,27 @@ class Interfaz
 
     void ItemMenu(Graphics g, int c, int y)
     {
-        var r = new Rectangle(10, y, AnchoMenu - 20, 34);
-        bool sel = Categoria == c || (c == Cat.Config && Categoria == Cat.Cartel), hover = r.Contains(Mouse);
-        if (sel || hover)
+        var r = new Rectangle(12, y, AnchoMenu - 24, 36);
+        bool sel = Categoria == c || (c == Cat.Config && Categoria == Cat.Cartel)
+            || (c == Cat.Todos && (Categoria <= Cat.Otros || Categoria == Cat.Agregar || Categoria == Cat.Detalle || Categoria == Cat.Prueba || Categoria == Cat.Botones || Categoria == Cat.Cargas || Categoria == Cat.Alcance));
+        bool hover = r.Contains(Mouse);
+        Color col;
+        if (!Claro && sel)
         {
-            using (var path = Dibujo.Redondeado(r, 6))
-            using (var b = new SolidBrush(sel ? CSel : CHover)) g.FillPath(b, path);
+            // Estilo PlayStation: la sección elegida se ve blanca
+            using (var path = Dibujo.Redondeado(r, 18)) using (var b = new SolidBrush(Color.FromArgb(245, 248, 255))) g.FillPath(b, path);
+            col = Color.FromArgb(10, 16, 36);
         }
-        if (sel) using (var path = Dibujo.Redondeado(new RectangleF(r.X, r.Y + 9, 3, 16), 1.5f)) using (var b = new SolidBrush(CAzul)) g.FillPath(b, path);
-        Color col = sel ? CTexto : CGris;
-        Texto(g, Glifos[c], FIcoMenu, col, new Rectangle(r.X + 12, r.Y, 20, r.Height), true);
-        Texto(g, Titulos[c], FMenu, col, new Rectangle(r.X + 42, r.Y, r.Width - 46, r.Height), false);
+        else
+        {
+            if (sel || hover)
+                using (var path = Dibujo.Redondeado(r, Claro ? 6 : 18))
+                using (var b = new SolidBrush(sel ? CSel : CHover)) g.FillPath(b, path);
+            if (sel && Claro) using (var path = Dibujo.Redondeado(new RectangleF(r.X, r.Y + 10, 3, 16), 1.5f)) using (var b = new SolidBrush(CAzul)) g.FillPath(b, path);
+            col = sel || hover ? CTexto : CGris;
+        }
+        Iconos.Dibujar(g, Glifos[c], 15, col, new RectangleF(r.X + 12, r.Y, 20, r.Height));
+        Texto(g, Titulos[c], sel ? FBoton : FMenu, col, new Rectangle(r.X + 42, r.Y, r.Width - 46, r.Height), false);
         int cc = c;
         Zonas.Add(new KeyValuePair<Rectangle, Action>(r, () => { Categoria = cc; if (AlCambiar != null) AlCambiar(); }));
     }
@@ -2437,12 +2474,11 @@ class Interfaz
             Zonas.Add(new KeyValuePair<Rectangle, Action>(r, () => { ClaveDetalle = dd.Clave; Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar(); }));
         }
 
-        using (var path = Dibujo.Redondeado(r, 10))
+        Superficie(g, r, 14, hover);
+        using (var path = Dibujo.Redondeado(r, 14))
         {
-            using (var b = new SolidBrush(hover ? CSel : CTarjeta)) g.FillPath(b, path);
             if (anima && Usa(3)) Liquido(g, path, r, d.Porcentaje);
             if (anima && Usa(2)) Aura(g, path, r);
-            else using (var p = new Pen(hover ? CBordeHover : CBorde)) g.DrawPath(p, path);
         }
 
         // Ícono (grande); el DualSense con su dibujo propio o la foto del usuario
@@ -2479,7 +2515,7 @@ class Interfaz
             else g.DrawImage(img, dst.X + (dst.Width - w) / 2, dst.Y + (dst.Height - h) / 2, w, h);
             g.InterpolationMode = im;
         }
-        else Texto(g, Glifos[d.Categoria], FIcoGrande, CTexto, caja, true);
+        else Iconos.Dibujar(g, Glifos[d.Categoria], 26, fantasma ? CGris : CTexto, caja);
 
         // Botón de opciones (⋯) a la derecha de todo
         var bo = BotonOpciones(r);
@@ -2489,7 +2525,7 @@ class Interfaz
             if (abierto || sobreBo) using (var b = new SolidBrush(abierto ? CSel : CHover)) g.FillPath(b, path);
             using (var p = new Pen(abierto || sobreBo ? CBordeHover : CBorde)) g.DrawPath(p, path);
         }
-        Texto(g, "\uE712", FIcoMenu, CTexto, bo, true);
+        Iconos.Dibujar(g, "\uF142", 15, CTexto, bo);
         var dmn = d;
         Zonas.Insert(0, new KeyValuePair<Rectangle, Action>(bo, () =>
         {
@@ -2530,7 +2566,7 @@ class Interfaz
 
         // Nombre y detalle
         int xt = caja.Right + 16, anchoTexto = xb - xt - 30;
-        string sub = Tipos[d.Categoria] + " · " + d.Conexion + (d.Lleno ? " · Carga completa" : d.Cargando ? " · Cargando" : "");
+        string sub = (SinTipo ? "" : Tipos[d.Categoria] + " · ") + d.Conexion + (d.Lleno ? " · Carga completa" : d.Cargando ? " · Cargando" : "");
         Texto(g, d.Nombre, FNombreGrande, fantasma ? CGris : CTexto, new Rectangle(xt, r.Y + 17, anchoTexto, 24), false);
         Texto(g, sub, FSub, d.Cargando || d.Lleno ? CVerde : CGris, new Rectangle(xt, r.Y + 44, anchoTexto, 20), false);
     }
@@ -2647,7 +2683,7 @@ class Interfaz
         {
             var bt = new Rectangle(x + i * (ancho + gap), r.Y + 64, ancho, 32);
             bool sel = Animacion == i, hover = bt.Contains(Mouse);
-            using (var path = Dibujo.Redondeado(bt, 6))
+            using (var path = Dibujo.Redondeado(bt, Redondez(bt)))
             {
                 using (var b = new SolidBrush(sel ? CAzul : hover ? CSel : CCaja)) g.FillPath(b, path);
                 if (!sel) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -2667,25 +2703,27 @@ class Interfaz
             using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
             using (var p = new Pen(Busqueda.Length > 0 ? CAzul : CBordeBoton)) g.DrawPath(p, path);
         }
-        Texto(g, "\uE721", FIcoMenu, CGris, new Rectangle(CajaBusqueda.X + 10, CajaBusqueda.Y, 20, CajaBusqueda.Height), true);
+        Iconos.Dibujar(g, "\uF002", 13, CGris, new RectangleF(CajaBusqueda.X + 10, CajaBusqueda.Y, 20, CajaBusqueda.Height));
         if (Busqueda.Length > 0)
         {
             PintarResultados(g, x0, ancho);
             return;
         }
         // Pestañas
-        string[] pest = { "General", "Avisos", "Apariencia", "Atajos", "Perfiles", "Datos" };
+        string[] pest = NombresPestanas;
         int gapP = 6, wP = (ancho - gapP * 5) / 6;
         for (int i = 0; i < 6; i++)
         {
             var bt = new Rectangle(x0 + i * (wP + gapP), Arriba, wP, 34);
             bool sel = PestanaConfig == i;
-            using (var path = Dibujo.Redondeado(bt, 7))
+            using (var path = Dibujo.Redondeado(bt, Claro ? 7 : bt.Height / 2f))
             {
-                using (var b = new SolidBrush(sel ? CAzul : bt.Contains(Mouse) ? CSel : CTarjeta)) g.FillPath(b, path);
+                // Estilo PlayStation: la pestaña elegida es blanca
+                Color fondo = sel ? (Claro ? CAzul : Color.FromArgb(245, 248, 255)) : bt.Contains(Mouse) ? CSel : (Claro ? CTarjeta : Color.FromArgb(20, 31, 62));
+                using (var b = new SolidBrush(fondo)) g.FillPath(b, path);
                 if (!sel) using (var p = new Pen(CBorde)) g.DrawPath(p, path);
             }
-            Texto(g, pest[i], FBoton, sel ? Color.White : CTexto, bt, true);
+            Texto(g, pest[i], FBoton, sel ? (Claro ? Color.White : Color.FromArgb(10, 16, 36)) : CTexto, bt, true);
             int ii = i;
             Zonas.Add(new KeyValuePair<Rectangle, Action>(bt, () => { PestanaConfig = ii; if (AlCambiar != null) AlCambiar(); }));
         }
@@ -2693,13 +2731,12 @@ class Interfaz
 
         if (PestanaConfig == 0)
         {
-            var rgen = new Rectangle(x0, y, ancho, 160);
+            var rgen = new Rectangle(x0, y, ancho, 124);
             Panel(g, rgen);
             Texto(g, "General", FNombre, CTexto, new Rectangle(rgen.X + 20, rgen.Y + 14, 200, 22), false);
             LineaInterruptor(g, new Rectangle(rgen.X + 20, rgen.Y + 44, rgen.Width - 40, 36), "Iniciar con Windows", Inicio, AlCambiarInicio);
-            LineaInterruptor(g, new Rectangle(rgen.X + 20, rgen.Y + 80, rgen.Width - 40, 36), "Atajo Ctrl+Alt+B: batería fija encima del juego", Atajo, AlCambiarAtajo);
-            LineaAjuste(g, new Rectangle(rgen.X + 20, rgen.Y + 116, rgen.Width - 40, 36), "Botón de silencio del control = micrófono de la PC", "Microfono", 0);
-            y += 170;
+            LineaAjuste(g, new Rectangle(rgen.X + 20, rgen.Y + 80, rgen.Width - 40, 36), "Botón de silencio del control = micrófono de la PC", "Microfono", 0);
+            y += 134;
 
             var rap = new Rectangle(x0, y, ancho, 88);
             Panel(g, rap);
@@ -2717,10 +2754,6 @@ class Interfaz
             MarcarSi(g, Rectangle.Inflate(rcg, -6, -2), "Al terminar de cargar (solo la próxima vez)");
             FilaChips(g, new Rectangle(rcg.X + 20, rcg.Y + 44, rcg.Width - 40, 32), "La PC va a…", new[] { "No hacer nada", "Suspenderse", "Apagarse" },
                 Math.Max(0, Math.Min(2, AppBandeja.LeerInt("AlCargar", 0))), op => { AppBandeja.GuardarInt("AlCargar", op); if (AlCambiar != null) AlCambiar(); });
-            y += 98;
-
-            FilaBoton(g, new Rectangle(x0, y, ancho, AltoFila), "Bluetooth de Windows",
-                "Abre la configuración de Bluetooth de Windows.", "Abrir", AlAbrirBT);
         }
         else if (PestanaConfig == 1)
         {
@@ -2752,10 +2785,9 @@ class Interfaz
             using (var p = new Pen(CBorde)) g.DrawLine(p, r.X + 20, ly, r.Right - 20, ly);
             FilaChips(g, new Rectangle(r.X + 20, ly + 8, r.Width - 40, 30), "Sonido de los avisos", new[] { "Ninguno", "Suave", "Alerta" },
                 Math.Max(0, Math.Min(2, AppBandeja.LeerInt("SonidoAviso", 0))), op => { AppBandeja.GuardarInt("SonidoAviso", op); SonidoAviso.Sonar(op); if (AlCambiar != null) AlCambiar(); });
-
-            PintarOpcionesCartel(g, new Rectangle(x0, r.Bottom + 10, ancho, AltoCartel));
         }
-        else if (PestanaConfig == 2)
+        else if (PestanaConfig == 2) PintarCartel(g, x0, y, ancho);
+        else if (PestanaConfig == 3)
         {
             var ra = new Rectangle(x0, y, ancho, AltoApariencia);
             Panel(g, ra);
@@ -2775,36 +2807,39 @@ class Interfaz
             SelectorPorcentaje(g, ra.X + 20, cy, "Ícono amarillo debajo de", "IconoAmarillo", 50, Color.FromArgb(240, 180, 0));
             SelectorPorcentaje(g, ra.X + 20, cy + 44, "Ícono rojo debajo de", "IconoRojo", 30, Color.FromArgb(215, 40, 40));
         }
-        else if (PestanaConfig == 3)
+        else if (PestanaConfig == 4)
         {
-            var rt = new Rectangle(x0, y, ancho, 64 + 72 + 8 * 34 + 14);
+            int altoAt = AltoAtajos;
+            var rt = new Rectangle(x0, y, ancho, altoAt);
             Panel(g, rt);
             Texto(g, "Atajos con el control", FNombre, CTexto, new Rectangle(rt.X + 20, rt.Y + 14, 300, 22), false);
             Texto(g, "Mantené apretado PS y tocá otro botón. No gastan batería del control.", FSub, CGris, new Rectangle(rt.X + 20, rt.Y + 36, rt.Width - 40, 20), false);
             LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 64, rt.Width - 40, 36), "Panel rápido con PS + Options", "PanelRapido", 1);
             LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 100, rt.Width - 40, 36), "Activar los demás atajos", "AtajosControl", 0);
-            var atajos = new[] {
-                new[] { "Options", "Abrir o cerrar el panel rápido" },
-                new[] { "↑", "Subir volumen de la PC" }, new[] { "↓", "Bajar volumen de la PC" },
-                new[] { "← / →", "Canción anterior / siguiente" }, new[] { "○", "Pausar o reproducir música" },
-                new[] { "△", "Mostrar u ocultar la batería encima del juego" }, new[] { "□", "Captura de pantalla (se guarda en Imágenes)" },
-                new[] { "R1", "Cambiar al siguiente perfil" } };
-            int ay = rt.Y + 142;
-            foreach (var a in atajos)
+            if (PerfilEditando < 0)
             {
-                using (var p = new Pen(CBorde)) g.DrawLine(p, rt.X + 20, ay - 2, rt.Right - 20, ay - 2);
-                var tecla = new Rectangle(rt.X + 20, ay + 3, 110, 26);
-                using (var path = Dibujo.Redondeado(tecla, 6))
+                // Lista de atajos en dos columnas, para que entre todo
+                var atajos = new[] {
+                    new[] { "Options", "Panel rápido" }, new[] { "△", "Batería en el juego" },
+                    new[] { "↑", "Subir volumen" }, new[] { "↓", "Bajar volumen" },
+                    new[] { "← / →", "Canción ant. / sig." }, new[] { "○", "Pausa / play" },
+                    new[] { "□", "Captura de pantalla" }, new[] { "R1", "Siguiente perfil" } };
+                int colW = (rt.Width - 40 - 16) / 2;
+                for (int i = 0; i < atajos.Length; i++)
                 {
-                    using (var b = new SolidBrush(CCaja)) g.FillPath(b, path);
-                    using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+                    int cx = rt.X + 20 + (i % 2) * (colW + 16), ay = rt.Y + 144 + (i / 2) * 34;
+                    var tecla = new Rectangle(cx, ay + 3, 96, 26);
+                    using (var path = Dibujo.Redondeado(tecla, Redondez(tecla)))
+                    {
+                        using (var b = new SolidBrush(CCaja)) g.FillPath(b, path);
+                        using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+                    }
+                    Texto(g, "PS + " + atajos[i][0], FSub, CTexto, tecla, true);
+                    Texto(g, atajos[i][1], FMenu, CTexto, new Rectangle(tecla.Right + 10, ay, colW - tecla.Width - 10, 32), false);
                 }
-                Texto(g, "PS + " + a[0], FSub, CTexto, tecla, true);
-                Texto(g, a[1], FMenu, CTexto, new Rectangle(tecla.Right + 16, ay, rt.Right - 20 - tecla.Right - 16, 32), false);
-                ay += 34;
             }
+            PintarPerfiles(g, x0, y + altoAt + 10, ancho);
         }
-        else if (PestanaConfig == 4) PintarPerfiles(g, x0, y, ancho);
         else
         {
             var rd = new Rectangle(x0, y, ancho, 96);
@@ -2846,7 +2881,7 @@ class Interfaz
         MarcarSi(g, Rectangle.Inflate(r, -6, -2), "Batería sobre el juego");
         Texto(g, "Se muestra con Ctrl+Alt+B o PS + △.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 38, r.Width - 290, 20), false);
         bool vis = CartelVisible != null && CartelVisible();
-        Boton(g, new Rectangle(r.Right - 20 - 130, r.Y + 21, 130, 34), "Elegir datos", false, true, () => { Categoria = Cat.Cartel; if (AlCambiar != null) AlCambiar(); });
+        Boton(g, new Rectangle(r.Right - 20 - 130, r.Y + 21, 130, 34), "Elegir datos", "\uF009", false, true, () => { Categoria = Cat.Cartel; if (AlCambiar != null) AlCambiar(); });
         Boton(g, new Rectangle(r.Right - 20 - 130 - 8 - 110, r.Y + 21, 110, 34), vis ? "Ocultar" : "Mostrar", false, true, AlAlternarCartel);
     }
 
@@ -2877,20 +2912,22 @@ class Interfaz
         }
     }
 
-    const int AltoGrupoCartel = 62, AltoOpcionesCartel = 16 + 4 * 42;
+    const int AltoGrupoCartel = 62, AltoOpcionesCartel = 14 + 5 * 42;
     int AltoDatosCartel { get { return 62 + DatosCartel.Grupos.Length * AltoGrupoCartel; } }
 
-    // Pantalla propia: qué datos muestra
-    void PintarCartel(Graphics g, int x0, int ancho)
-    {
-        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", false, true, () => { Categoria = Cat.Config; PestanaConfig = 1; if (AlCambiar != null) AlCambiar(); });
-        bool vis = CartelVisible != null && CartelVisible();
-        Boton(g, new Rectangle(x0 + ancho - 100 - 8 - 110, 22, 110, 34), vis ? "Ocultar" : "Mostrar", false, true, AlAlternarCartel);
+    int AltoAtajos { get { return 64 + 72 + (PerfilEditando < 0 ? 4 * 34 + 8 : 0) + 6; } }
+    int AltoCartelTab { get { return AltoDatosCartel + 10 + AltoOpcionesCartel; } }
 
-        var r = new Rectangle(x0, Arriba, ancho, AltoDatosCartel);
+    // Pestaña "En el juego": qué datos muestra la batería sobre el juego y cómo se ve
+    void PintarCartel(Graphics g, int x0, int y0, int ancho)
+    {
+        var r = new Rectangle(x0, y0, ancho, AltoDatosCartel);
         Panel(g, r);
         Texto(g, "Qué datos muestra", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 300, 22), false);
-        Texto(g, "Tocá para prender o apagar. Se pueden elegir varios.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 40, 20), false);
+        MarcarSi(g, Rectangle.Inflate(r, -6, -2), "Qué datos muestra");
+        Texto(g, "Tocá para prender o apagar. Se pueden elegir varios.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 170, 20), false);
+        bool vis = CartelVisible != null && CartelVisible();
+        Boton(g, new Rectangle(r.Right - 20 - 120, r.Y + 16, 120, 34), vis ? "Ocultar" : "Mostrar", vis ? "\uF00D" : "\uF04B", true, true, AlAlternarCartel);
         int y = r.Y + 62;
         for (int i = 0; i < DatosCartel.Grupos.Length; i++)
         {
@@ -2902,6 +2939,8 @@ class Interfaz
         var ro = new Rectangle(x0, r.Bottom + 10, ancho, AltoOpcionesCartel);
         Panel(g, ro);
         int oy = ro.Y + 12;
+        LineaInterruptor(g, new Rectangle(ro.X + 20, oy - 2, ro.Width - 40, 36), "Atajo Ctrl+Alt+B: mostrar u ocultar", Atajo, AlCambiarAtajo, false);
+        oy += 42;
         FilaChips(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), "Estilo", Widgets.Estilos,
             Math.Max(0, Math.Min(Widgets.Estilos.Length - 1, AppBandeja.LeerInt("CF_Estilo", 1))), op => { AppBandeja.GuardarInt("CF_Estilo", op); if (AlCambiar != null) AlCambiar(); });
         oy += 42;
@@ -2912,7 +2951,7 @@ class Interfaz
             Math.Max(0, Math.Min(DatosCartel.Acciones.Length - 1, AppBandeja.LeerInt("CF_AccionCual", 0))), op => { AppBandeja.GuardarInt("CF_AccionCual", op); DatosCartel.Refrescar(); if (AlCambiar != null) AlCambiar(); });
         oy += 42;
         Texto(g, "Clima", FMenu, CTexto, new Rectangle(ro.X + 20, oy, 150, 32), false);
-        Texto(g, (DatosCartel.Ciudad ?? "Tu ciudad") + " (se detecta sola por internet)", FMenu, CGris, new Rectangle(ro.X + 170, oy, ro.Width - 190, 32), false);
+        Texto(g, (DatosCartel.Ciudad ?? "Tu ciudad") + " (se detecta sola por internet)", FMenu, CGris, new Rectangle(ro.X + 20 + 150, oy, ro.Width - 190, 32), false);
     }
 
     public int VersionNotas;   // qué versión se está mirando en Novedades
@@ -2975,7 +3014,7 @@ class Interfaz
         foreach (var linea in Novedades.Notas[v])
         {
             using (var b = new SolidBrush(CAzul)) g.FillEllipse(b, r.X + 24, y + 9, 6, 6);
-            Texto(g, linea, FMenu, CTexto, new Rectangle(r.X + 40, y, r.Width - 60, 24), false);
+            Texto(g, linea, g.MeasureString(linea, FMenu).Width > r.Width - 60 ? FSub : FMenu, CTexto, new Rectangle(r.X + 40, y, r.Width - 60, 24), false);
             y += 26;
         }
     }
@@ -2990,7 +3029,7 @@ class Interfaz
         var valor = new Rectangle(menos.Right + 4, y, 64, 32);
         var mas = new Rectangle(valor.Right + 4, y, 32, 32);
         foreach (var bt in new[] { menos, mas })
-            using (var path = Dibujo.Redondeado(bt, 6))
+            using (var path = Dibujo.Redondeado(bt, Redondez(bt)))
             {
                 using (var b = new SolidBrush(bt.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
                 using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -3015,7 +3054,7 @@ class Interfaz
         var mas = new Rectangle(valor.Right + 4, y, 32, 32);
         foreach (var bt in new[] { menos, mas })
         {
-            using (var path = Dibujo.Redondeado(bt, 6))
+            using (var path = Dibujo.Redondeado(bt, Redondez(bt)))
             {
                 using (var b = new SolidBrush(bt.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
                 using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -3118,7 +3157,7 @@ class Interfaz
         // Nombre (se edita escribiendo en el recuadro)
         Texto(g, "Nombre", FMenu, CTexto, new Rectangle(xl, y, 110, 32), false);
         var caja = new Rectangle(xc, y, 240, 32);
-        using (var path = Dibujo.Redondeado(caja, 6))
+        using (var path = Dibujo.Redondeado(caja, Redondez(caja)))
         {
             using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
             using (var pen = new Pen(caja.Contains(Mouse) ? CAzul : CBordeBoton)) g.DrawPath(pen, path);
@@ -3133,7 +3172,7 @@ class Interfaz
         {
             var ch = new Rectangle(px, y, op.Key == -1 ? 72 : 104, 30);
             bool sel = p.Color == op.Key;
-            using (var path = Dibujo.Redondeado(ch, 6))
+            using (var path = Dibujo.Redondeado(ch, Redondez(ch)))
             {
                 using (var b = new SolidBrush(sel ? CAzul : ch.Contains(Mouse) ? CSel : CTarjeta)) g.FillPath(b, path);
                 if (!sel) using (var pen = new Pen(CBordeBoton)) g.DrawPath(pen, path);
@@ -3169,7 +3208,7 @@ class Interfaz
         var valor = new Rectangle(menos.Right + 4, y, 98, 32);
         var mas = new Rectangle(valor.Right + 4, y, 32, 32);
         foreach (var bt in new[] { menos, mas })
-            using (var path = Dibujo.Redondeado(bt, 6))
+            using (var path = Dibujo.Redondeado(bt, Redondez(bt)))
             {
                 using (var b = new SolidBrush(habilitado && bt.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
                 using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -3261,7 +3300,7 @@ class Interfaz
                     using (var lg = new LinearGradientBrush(slot, Color.FromArgb(60, 70, 110), Color.FromArgb(30, 32, 48), 45f)) g.FillRectangle(lg, slot);
                     var ic = Juegos.IconoDe(j);
                     if (ic != null) g.DrawImage(ic, new Rectangle(slot.X + (slot.Width - 32) / 2, slot.Y + (slot.Height - 32) / 2, 32, 32));
-                    else Texto(g, "\uE7FC", FIcoGrande, Color.White, slot, true);
+                    else Iconos.Dibujar(g, "\uF11B", 28, Color.White, slot);
                 }
                 g.Restore(est);
             }
@@ -3280,7 +3319,7 @@ class Interfaz
             string exe = j.Exe;
             // Botón Gatillos
             var bgt = new Rectangle(r.Right - 20 - 70 - 8 - 120, r.Y + 46, 120, 26);
-            using (var path = Dibujo.Redondeado(bgt, 6))
+            using (var path = Dibujo.Redondeado(bgt, Redondez(bgt)))
             {
                 using (var b = new SolidBrush(bgt.Contains(Mouse) || JuegoExpandido == exe + "|g" ? CSel : CCaja)) g.FillPath(b, path);
                 using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -3289,7 +3328,7 @@ class Interfaz
             Zonas.Add(new KeyValuePair<Rectangle, Action>(bgt, () => { JuegoExpandido = JuegoExpandido == exe + "|g" ? null : exe + "|g"; if (AlCambiar != null) AlCambiar(); }));
             // Botón Luz
             var bl = new Rectangle(r.Right - 20 - 70, r.Y + 46, 70, 26);
-            using (var path = Dibujo.Redondeado(bl, 6))
+            using (var path = Dibujo.Redondeado(bl, Redondez(bl)))
             {
                 using (var b = new SolidBrush(bl.Contains(Mouse) || JuegoExpandido == exe ? CSel : CCaja)) g.FillPath(b, path);
                 using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -3308,7 +3347,7 @@ class Interfaz
                 Texto(g, "Luz del control en este juego:", FSub, CGris, new Rectangle(rx.X, rx.Y, 200, rx.Height), false);
                 int px = rx.X + 206;
                 var sin = new Rectangle(px, rx.Y + 8, 70, 30);
-                using (var path = Dibujo.Redondeado(sin, 6))
+                using (var path = Dibujo.Redondeado(sin, Redondez(sin)))
                 {
                     using (var b = new SolidBrush(luz < 0 ? CAzul : sin.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
                     if (luz >= 0) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -3345,7 +3384,7 @@ class Interfaz
     public DateTime ConfirmarReinicio = DateTime.MinValue;
     void PintarBotones(Graphics g, int x0, int ancho, Dispositivo d)
     {
-        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", false, true, () => { Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar(); });
+        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", "\uF060", false, true, () => { Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar(); });
         if (d == null) return;
         int y = Arriba;
         var rc = new Rectangle(x0, y, ancho, 64);
@@ -3413,7 +3452,7 @@ class Interfaz
     // ================= Estadísticas de carga =================
     void PintarCargas(Graphics g, int x0, int ancho, Dispositivo d)
     {
-        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", false, true, () => { Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar(); });
+        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", "\uF060", false, true, () => { Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar(); });
         if (d == null) return;
         var l = Cargas.De(d.Clave);
         int y = Arriba, gap = 10, w = (ancho - gap * 2) / 3;
@@ -3450,11 +3489,11 @@ class Interfaz
         y += 146;
 
         // Últimas cargas
-        var ru = new Rectangle(x0, y, ancho, 46 + 5 * 32);
+        var ru = new Rectangle(x0, y, ancho, AltoUltimasCargas(l.Count));
         Panel(g, ru);
         Texto(g, "Últimas cargas", FNombre, CTexto, new Rectangle(ru.X + 20, ru.Y + 12, 200, 22), false);
         int ly = ru.Y + 44;
-        if (l.Count == 0) Texto(g, "Todavía no hay cargas. Se registran solas cada vez que cargás el control (al menos 20%).", FSub, CGris, new Rectangle(ru.X + 20, ly, ru.Width - 40, 24), false);
+        if (l.Count == 0) Texto(g, "Todavía no hay cargas. Se anotan solas cada vez que cargás el control.", FSub, CGris, new Rectangle(ru.X + 20, ly, ru.Width - 40, 24), false);
         for (int i = l.Count - 1, k = 0; i >= 0 && k < 5; i--, k++)
         {
             var c = l[i];
@@ -3470,7 +3509,7 @@ class Interfaz
     // ================= Alcance del Bluetooth =================
     void PintarAlcance(Graphics g, int x0, int ancho, Dispositivo d)
     {
-        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", false, true, () =>
+        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", "\uF060", false, true, () =>
         {
             if (AlCerrarPrueba != null) AlCerrarPrueba();
             Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar();
@@ -3549,7 +3588,7 @@ class Interfaz
         {
             var bt = new Rectangle(x + i * (w + gap), r.Y, w, r.Height);
             bool sel = elegido == i;
-            using (var path = Dibujo.Redondeado(bt, 6))
+            using (var path = Dibujo.Redondeado(bt, Redondez(bt)))
             {
                 using (var b = new SolidBrush(sel ? CAzul : bt.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
                 if (!sel) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -3560,19 +3599,53 @@ class Interfaz
         }
     }
 
-    void Panel(Graphics g, Rectangle r)
+    void Panel(Graphics g, Rectangle r) { Superficie(g, r, 12, false); }
+
+    // Botones, pestañas y selectores: redondeo de píldora en estilo PlayStation
+    static float Redondez(Rectangle r) { return Claro ? 6 : Math.Min(r.Height, r.Width) / 2f; }
+
+    // Fondo de paneles y tarjetas: en estilo PlayStation, un degradé suave con un brillo arriba
+    void Superficie(Graphics g, Rectangle r, float radio, bool resaltada)
     {
-        using (var path = Dibujo.Redondeado(r, 8))
+        using (var path = Dibujo.Redondeado(r, radio))
         {
-            using (var b = new SolidBrush(CTarjeta)) g.FillPath(b, path);
-            using (var p = new Pen(CBorde)) g.DrawPath(p, path);
+            if (Claro)
+            {
+                using (var b = new SolidBrush(resaltada ? CSel : CTarjeta)) g.FillPath(b, path);
+                using (var p = new Pen(resaltada ? CBordeHover : CBorde)) g.DrawPath(p, path);
+                return;
+            }
+            Color arriba = resaltada ? Color.FromArgb(36, 56, 108) : Color.FromArgb(24, 36, 70), abajo = resaltada ? Color.FromArgb(26, 42, 86) : Color.FromArgb(16, 25, 52);
+            using (var b = new LinearGradientBrush(new Rectangle(r.X, r.Y - 1, r.Width, r.Height + 2), arriba, abajo, LinearGradientMode.Vertical)) g.FillPath(b, path);
+            using (var p = new Pen(resaltada ? Color.FromArgb(120, 150, 215) : Color.FromArgb(40, 58, 104))) g.DrawPath(p, path);
+            // Línea de luz en el borde de arriba
+            using (var p = new Pen(Color.FromArgb(resaltada ? 70 : 34, 255, 255, 255)))
+                g.DrawLine(p, r.X + radio, r.Y + 1, r.Right - radio, r.Y + 1);
         }
     }
 
-    void LineaInterruptor(Graphics g, Rectangle r, string texto, bool activo, Action accion)
+    // Fondo de la ventana: azul noche con brillos suaves, como el menú de la PS5
+    static void FondoPS(Graphics g, int W, int H)
+    {
+        using (var b = new LinearGradientBrush(new Rectangle(0, 0, W, H + 1), Color.FromArgb(10, 18, 44), Color.FromArgb(6, 9, 22), LinearGradientMode.Vertical)) g.FillRectangle(b, 0, 0, W, H);
+        Brillo(g, new RectangleF(W - 420, -260, 760, 520), Color.FromArgb(70, 0, 112, 235));
+        Brillo(g, new RectangleF(AnchoMenu - 200, H - 220, 600, 420), Color.FromArgb(38, 60, 90, 255));
+    }
+
+    static void Brillo(Graphics g, RectangleF r, Color c)
+    {
+        using (var gp = new GraphicsPath())
+        {
+            gp.AddEllipse(r);
+            using (var b = new PathGradientBrush(gp) { CenterColor = c, SurroundColors = new[] { Color.FromArgb(0, c) } }) g.FillPath(b, gp);
+        }
+    }
+
+    void LineaInterruptor(Graphics g, Rectangle r, string texto, bool activo, Action accion) { LineaInterruptor(g, r, texto, activo, accion, true); }
+    void LineaInterruptor(Graphics g, Rectangle r, string texto, bool activo, Action accion, bool linea)
     {
         MarcarSi(g, r, texto);
-        using (var p = new Pen(CBorde)) g.DrawLine(p, r.X, r.Y, r.Right, r.Y);
+        if (linea) using (var p = new Pen(CBorde)) g.DrawLine(p, r.X, r.Y, r.Right, r.Y);
         bool hover = r.Contains(Mouse);
         Texto(g, texto, FMenu, CTexto, new Rectangle(r.X, r.Y, r.Width - 60, r.Height), false);
         Interruptor(g, new RectangleF(r.Right - 44, r.Y + (r.Height - 22) / 2f, 44, 22), activo);
@@ -3603,13 +3676,13 @@ class Interfaz
 
     void PintarDetalle(Graphics g, int x0, int ancho, Dispositivo d)
     {
-        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", false, true, () => { Categoria = Cat.Todos; if (AlCambiar != null) AlCambiar(); });
+        Boton(g, new Rectangle(x0 + ancho - 100, 22, 100, 34), "Volver", "\uF060", false, true, () => { Categoria = Cat.Todos; if (AlCambiar != null) AlCambiar(); });
         if (d != null)
         {
             var dd0 = d;
             bool bt = EsBluetooth != null && EsBluetooth(d.Clave);
-            Boton(g, new Rectangle(x0 + ancho - 100 - 8 - 100, 22, 100, 34), "Apagar", false, bt, () => { if (AlApagarControl != null) AlApagarControl(dd0.Clave); });
-            Boton(g, new Rectangle(x0 + ancho - 100 - 8 - 100 - 8 - 100, 22, 100, 34), "Buscar", false, true, () => { if (AlBuscarControl != null) AlBuscarControl(dd0.Clave); });
+            Boton(g, new Rectangle(x0 + ancho - 100 - 8 - 100, 22, 100, 34), "Apagar", "\uF011", false, bt, () => { if (AlApagarControl != null) AlApagarControl(dd0.Clave); });
+            Boton(g, new Rectangle(x0 + ancho - 100 - 8 - 100 - 8 - 116, 22, 116, 34), "Encontrar", "\uF601", false, true, () => { if (AlBuscarControl != null) AlBuscarControl(dd0.Clave); });
         }
         if (d == null)
         {
@@ -3629,8 +3702,8 @@ class Interfaz
         Dato(g, new Rectangle(x0, y, w, 84), "Batería", d.Porcentaje + "%", estado, d.Cargando || d.Lleno ? CVerde : CGris);
         var r2 = new Rectangle(x0 + (w + gap), y, w, 84);
         if (d.Lleno) Dato(g, r2, "Carga completa", "Listo", "Podés desconectarlo", CGris);
-        else if (d.Cargando) Dato(g, r2, "Completa en", "~" + Historial.Duracion((100 - d.Porcentaje) / vC), propioC ? "Según tus cargas" : "Estimación general", CGris);
-        else Dato(g, r2, "Tiempo restante", "~" + Historial.Duracion(d.Porcentaje / vD), propioD ? "Según tu uso" : "Estimación general", CGris);
+        else if (d.Cargando) Dato(g, r2, "Completa en", "~" + Historial.Duracion((100 - d.Porcentaje) / vC), propioC ? "Según tus cargas" : "Estimado", CGris);
+        else Dato(g, r2, "Tiempo restante", "~" + Historial.Duracion(d.Porcentaje / vD), propioD ? "Según tu uso" : "Estimado", CGris);
         Dato(g, new Rectangle(x0 + (w + gap) * 2, y, w, 84), "Una carga dura", "~" + Historial.Duracion(100 / vD),
             propioD ? "Medido " + sesD + (sesD == 1 ? " vez" : " veces") : "Se ajusta al jugar", CGris);
         string estSalud, desde;
@@ -3649,7 +3722,7 @@ class Interfaz
         {
             var bt = new Rectangle(rh.Right - 20 - (2 - i) * 92 + (i == 0 ? -6 : 0), rh.Y + 10, 86, 28);
             bool sel = RangoHistorial == i;
-            using (var path = Dibujo.Redondeado(bt, 6))
+            using (var path = Dibujo.Redondeado(bt, Redondez(bt)))
             {
                 using (var b = new SolidBrush(sel ? CAzul : bt.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
                 if (!sel) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -3674,7 +3747,7 @@ class Interfaz
         {
             var ch = new Rectangle(px, cy, op.Key == -1 ? 84 : 112, 30);
             bool sel = actual == op.Key;
-            using (var path = Dibujo.Redondeado(ch, 6))
+            using (var path = Dibujo.Redondeado(ch, Redondez(ch)))
             {
                 using (var b = new SolidBrush(sel ? CAzul : ch.Contains(Mouse) ? CSel : CCaja)) g.FillPath(b, path);
                 if (!sel) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -3708,10 +3781,10 @@ class Interfaz
         Panel(g, rt);
         Texto(g, "Herramientas", FNombre, CTexto, new Rectangle(rt.X + 20, rt.Y, 120, rt.Height), false);
         int bw = 92, bx = rt.Right - 20 - bw * 4 - 8 * 3;
-        Boton(g, new Rectangle(bx, rt.Y + 17, bw, 34), "Cargas", false, true, () => { Categoria = Cat.Cargas; if (AlCambiar != null) AlCambiar(); });
-        Boton(g, new Rectangle(bx + (bw + 8), rt.Y + 17, bw, 34), "Alcance", false, true, () => { if (AlAbrirAlcance != null) AlAbrirAlcance(); });
-        Boton(g, new Rectangle(bx + (bw + 8) * 2, rt.Y + 17, bw, 34), "Botones", false, true, () => { Categoria = Cat.Botones; if (AlCambiar != null) AlCambiar(); });
-        Boton(g, new Rectangle(bx + (bw + 8) * 3, rt.Y + 17, bw, 34), "Probar", true, true, AlAbrirPrueba);
+        Boton(g, new Rectangle(bx, rt.Y + 17, bw, 34), "Cargas", "\uF0E7", false, true, () => { Categoria = Cat.Cargas; if (AlCambiar != null) AlCambiar(); });
+        Boton(g, new Rectangle(bx + (bw + 8), rt.Y + 17, bw, 34), "Alcance", "\uF012", false, true, () => { if (AlAbrirAlcance != null) AlAbrirAlcance(); });
+        Boton(g, new Rectangle(bx + (bw + 8) * 2, rt.Y + 17, bw, 34), "Botones", "\uF25A", false, true, () => { Categoria = Cat.Botones; if (AlCambiar != null) AlCambiar(); });
+        Boton(g, new Rectangle(bx + (bw + 8) * 3, rt.Y + 17, bw, 34), "Probar", "\uF11B", true, true, AlAbrirPrueba);
     }
 
     void Dato(Graphics g, Rectangle r, string titulo, string valor, string pie, Color colPie)
@@ -3774,7 +3847,7 @@ class Interfaz
     // ================= Prueba del control en vivo =================
     void PintarPrueba(Graphics g, int x0, int ancho)
     {
-        Boton(g, new Rectangle(x0 + ancho - 110, 22, 110, 34), "Volver", false, true, () =>
+        Boton(g, new Rectangle(x0 + ancho - 110, 22, 110, 34), "Volver", "\uF060", false, true, () =>
         {
             if (AlCerrarPrueba != null) AlCerrarPrueba();
             Categoria = Cat.Detalle; if (AlCambiar != null) AlCambiar();
@@ -3821,7 +3894,7 @@ class Interfaz
         {
             int fila = i / porFila, col = i % porFila;
             var br = new Rectangle(rb.X + 20 + col * (bw + 6), rb.Y + 42 + fila * 37, bw, 31);
-            using (var path = Dibujo.Redondeado(br, 6))
+            using (var path = Dibujo.Redondeado(br, Redondez(br)))
             {
                 using (var b = new SolidBrush(activos[i] ? CAzul : CCaja)) g.FillPath(b, path);
                 if (!activos[i]) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
@@ -3904,23 +3977,48 @@ class Interfaz
     }
 
     // Botón propio: principal (azul) o secundario (con borde)
-    void Boton(Graphics g, Rectangle bt, string texto, bool principal, bool habilitado, Action accion)
+    void Boton(Graphics g, Rectangle bt, string texto, bool principal, bool habilitado, Action accion) { Boton(g, bt, texto, null, principal, habilitado, accion); }
+
+    // Botón con ícono opcional a la izquierda del texto
+    void Boton(Graphics g, Rectangle bt, string texto, string icono, bool principal, bool habilitado, Action accion)
     {
         bool hover = habilitado && bt.Contains(Mouse);
-        using (var path = Dibujo.Redondeado(bt, 6))
+        float radio = Claro ? 6 : bt.Height / 2f;   // estilo PlayStation: botones redondeados tipo píldora
+        using (var path = Dibujo.Redondeado(bt, radio))
         {
             if (principal)
             {
-                Color c = !habilitado ? Color.FromArgb(62, 72, 92) : hover ? Color.FromArgb(100, 160, 250) : CAzul;
-                using (var b = new SolidBrush(c)) g.FillPath(b, path);
+                if (!habilitado) using (var b = new SolidBrush(Claro ? Color.FromArgb(62, 72, 92) : Color.FromArgb(30, 44, 80))) g.FillPath(b, path);
+                else if (Claro) using (var b = new SolidBrush(hover ? Color.FromArgb(100, 160, 250) : CAzul)) g.FillPath(b, path);
+                else
+                {
+                    using (var b = new LinearGradientBrush(new Rectangle(bt.X, bt.Y - 1, bt.Width, bt.Height + 2), hover ? Color.FromArgb(40, 150, 255) : Color.FromArgb(18, 128, 250), Color.FromArgb(0, 92, 210), LinearGradientMode.Vertical)) g.FillPath(b, path);
+                    if (hover) using (var p = new Pen(Color.FromArgb(200, 255, 255, 255), 1.5f)) g.DrawPath(p, path);
+                }
             }
             else
             {
-                using (var b = new SolidBrush(hover ? CSel : CTarjeta)) g.FillPath(b, path);
-                using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+                if (!Claro && hover)
+                {
+                    // Al pasar el mouse: se pone blanco, como el foco del menú de la PS5
+                    using (var b = new SolidBrush(Color.FromArgb(240, 245, 250, 255))) g.FillPath(b, path);
+                }
+                else
+                {
+                    using (var b = new SolidBrush(hover ? CSel : Claro ? CTarjeta : Color.FromArgb(22, 34, 66))) g.FillPath(b, path);
+                    using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+                }
             }
         }
-        Texto(g, texto, FBoton, !habilitado ? CGris : principal ? Color.White : CTexto, bt, true);
+        Color ct = !habilitado ? CGris : principal ? Color.White : (!Claro && hover) ? Color.FromArgb(10, 16, 36) : CTexto;
+        if (icono == null) Texto(g, texto, FBoton, ct, bt, true);
+        else
+        {
+            float tw = g.MeasureString(texto, FBoton).Width;
+            float total = 16 + 6 + tw, x = bt.X + (bt.Width - total) / 2;
+            Iconos.Dibujar(g, icono, 13, ct, new RectangleF(x, bt.Y, 16, bt.Height));
+            Texto(g, texto, FBoton, ct, new Rectangle((int)(x + 20), bt.Y, (int)Math.Ceiling(tw) + 6, bt.Height), false);
+        }
         if (habilitado && accion != null) Zonas.Add(new KeyValuePair<Rectangle, Action>(bt, accion));
     }
 
@@ -3966,7 +4064,7 @@ class Interfaz
             }
             var caja = new Rectangle(t.X + 14, t.Y + (t.Height - 40) / 2, 40, 40);
             using (var path = Dibujo.Redondeado(caja, 7)) using (var b = new SolidBrush(CCaja)) g.FillPath(b, path);
-            Texto(g, Glifos[e.Categoria], FIcoTarjeta, CTexto, caja, true);
+            Iconos.Dibujar(g, Glifos[e.Categoria], 18, CTexto, caja);
             int xt = caja.Right + 14, at = ancho - (xt - x0) - 20 - 140 - 16;
             Color col = e.Estado == 2 ? CVerde : e.Estado == 3 ? CRojo : CGris;
             Texto(g, e.Nombre, FNombre, CTexto, new Rectangle(xt, t.Y + 13, at, 22), false);
@@ -4563,8 +4661,8 @@ class AvisoFlotante : Form
             g.Clear(Color.Transparent);
             using (var p = Dibujo.Redondeado(new RectangleF(0.5f, 0.5f, 359, 83), 12))
             {
-                using (var b = new SolidBrush(Color.FromArgb(250, 32, 32, 35))) g.FillPath(b, p);
-                using (var pen = new Pen(Color.FromArgb(78, 78, 84), 1f)) g.DrawPath(pen, p);
+                using (var b = new LinearGradientBrush(new RectangleF(0, -1, 360, 86), Color.FromArgb(250, 22, 34, 68), Color.FromArgb(250, 12, 19, 42), LinearGradientMode.Vertical)) g.FillPath(b, p);
+                using (var pen = new Pen(Color.FromArgb(60, 86, 150), 1f)) g.DrawPath(pen, p);
             }
             // Ícono: pila con poca carga
             Color acento = tipo == 1 ? Color.FromArgb(232, 64, 64) : tipo == 2 ? Color.FromArgb(46, 160, 80) : tipo == 3 ? Color.FromArgb(50, 120, 230) : Color.FromArgb(240, 170, 0);
@@ -4582,7 +4680,7 @@ class AvisoFlotante : Form
             using (var ft = new Font("Segoe UI", 16, FontStyle.Bold, GraphicsUnit.Pixel))
             using (var fd = new Font("Segoe UI", 13.5f, FontStyle.Regular, GraphicsUnit.Pixel))
             using (var bt = new SolidBrush(Color.FromArgb(245, 245, 247)))
-            using (var bd = new SolidBrush(Color.FromArgb(175, 175, 182)))
+            using (var bd = new SolidBrush(Color.FromArgb(160, 175, 210)))
             using (var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
             {
                 g.DrawString(titulo, ft, bt, new RectangleF(80, 20, 264, 24), sf);
@@ -6206,7 +6304,7 @@ class CuentaRegresiva : Form
     {
         this.apagar = apagar;
         FormBorderStyle = FormBorderStyle.None; TopMost = true; ShowInTaskbar = false; StartPosition = FormStartPosition.CenterScreen;
-        DoubleBuffered = true; BackColor = Color.FromArgb(24, 24, 28); KeyPreview = true;
+        DoubleBuffered = true; BackColor = Color.FromArgb(12, 20, 44); KeyPreview = true;
         using (var g = CreateGraphics()) esc = g.DpiX / 96f;
         Size = new Size((int)(420 * esc), (int)(220 * esc));
         Region = new Region(Dibujo.Redondeado(new RectangleF(0, 0, Width, Height), 16 * esc));
@@ -6247,7 +6345,7 @@ class CuentaRegresiva : Form
     protected override void OnPaint(PaintEventArgs e)
     {
         var g = e.Graphics; g.ScaleTransform(esc, esc); g.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var p = new Pen(Color.FromArgb(90, 90, 100), 2)) using (var borde = Dibujo.Redondeado(new RectangleF(1, 1, 418, 218), 16)) g.DrawPath(p, borde);
+        using (var p = new Pen(Color.FromArgb(70, 100, 170), 2)) using (var borde = Dibujo.Redondeado(new RectangleF(1, 1, 418, 218), 16)) g.DrawPath(p, borde);
         using (var fT = new Font("Segoe UI", 18, FontStyle.Bold, GraphicsUnit.Pixel))
         using (var fN = new Font("Segoe UI", 40, FontStyle.Bold, GraphicsUnit.Pixel))
         using (var fS = new Font("Segoe UI", 13.5f, GraphicsUnit.Pixel))
@@ -6255,10 +6353,10 @@ class CuentaRegresiva : Form
         {
             var fl = TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix;
             TextRenderer.DrawText(g, "El control terminó de cargar", fT, new Rectangle(0, 18, 420, 28), Color.FromArgb(240, 240, 244), fl);
-            TextRenderer.DrawText(g, (apagar ? "La PC se va a apagar en " : "La PC se va a suspender en ") + quedan + " s", fS, new Rectangle(0, 52, 420, 24), Color.FromArgb(170, 170, 180), fl);
+            TextRenderer.DrawText(g, (apagar ? "La PC se va a apagar en " : "La PC se va a suspender en ") + quedan + " s", fS, new Rectangle(0, 52, 420, 24), Color.FromArgb(148, 162, 196), fl);
             TextRenderer.DrawText(g, quedan.ToString(), fN, new Rectangle(0, 80, 420, 60), Color.FromArgb(255, 190, 70), fl);
             using (var path = Dibujo.Redondeado(botonCancelar, 10))
-            using (var b = new SolidBrush(sobre ? Color.FromArgb(100, 160, 250) : Color.FromArgb(76, 141, 246))) g.FillPath(b, path);
+            using (var b = new SolidBrush(sobre ? Color.FromArgb(40, 150, 255) : Color.FromArgb(0, 112, 235))) g.FillPath(b, path);
             TextRenderer.DrawText(g, "Cancelar (○)", fB, botonCancelar, Color.White, fl);
         }
     }
@@ -6269,7 +6367,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "2.9.6";
+    public const string Version = "3.0.0";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6433,17 +6531,24 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
         new[] {
-            "La batería sobre el juego ahora se ve como mini widgets, con íconos y colores.",
-            "Cuatro estilos a elección: Lista, Tarjetas, Cristal y Píldoras.",
-            "Cada tipo de dato tiene su color: básicos, juego, internet y PC.",
-            "El estilo se elige en Configuración → Avisos → Elegir datos."
+            "Nuevo diseño estilo PlayStation: azul noche, brillos suaves y detalles en blanco.",
+            "Menú más simple, con los dispositivos agrupados por tipo.",
+            "Íconos nuevos en toda la app, del mismo estilo que los widgets.",
+            "Configuración reordenada: pestaña En el juego, y Control con atajos y perfiles.",
+            "Detalles pulidos: textos completos, recuadros a medida y botones más claros."
         },
         new[] {
-            "Batería sobre el juego: pantalla propia para elegir qué datos muestra.",
+            "La batería sobre el juego se ve como mini widgets, con íconos y colores.",
+            "Cuatro estilos a elección: Lista, Tarjetas, Cristal y Píldoras.",
+            "Cada tipo de dato tiene su color: básicos, juego, internet y PC.",
+            "El estilo se elige en Configuración → En el juego."
+        },
+        new[] {
+            "Batería sobre el juego: se elige qué datos muestra.",
             "Nuevos: fecha, total jugado hoy, cronómetro de la partida y próxima pausa.",
             "De internet: clima, dólar (blue, oficial o MEP), una acción y bitcoin.",
             "De la PC: temperatura, ping, velocidad de descarga y batería de notebook."
@@ -6451,7 +6556,7 @@ static class Novedades
         new[] {
             "La batería sobre el juego ahora puede mostrar más datos.",
             "Hora, tiempo restante, tiempo jugado hoy, CPU y RAM, y otros aparatos.",
-            "Se eligen en Configuración → Avisos → Batería sobre el juego."
+            "Se eligen en Configuración → En el juego."
         },
         new[] {
             "Arreglado: al minimizar y volver a abrir, la ventana aparecía corrida.",
@@ -6551,7 +6656,7 @@ class PanelRapido : Form
         StartPosition = FormStartPosition.Manual;
         KeyPreview = true;
         DoubleBuffered = true;
-        BackColor = Color.FromArgb(24, 24, 28);
+        BackColor = Color.FromArgb(12, 20, 44);   // azul noche, estilo PlayStation
         using (var g = CreateGraphics()) esc = g.DpiX / 96f;
         Size = new Size((int)(440 * esc), (int)(AltoTotal() * esc));
         var reloj = new System.Windows.Forms.Timer { Interval = 500 };
@@ -6699,13 +6804,13 @@ class PanelRapido : Form
         g.ScaleTransform(esc, esc);
         g.SmoothingMode = SmoothingMode.AntiAlias;
         g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-        Color texto = Color.FromArgb(240, 240, 244), gris = Color.FromArgb(160, 160, 170), azul = Color.FromArgb(76, 141, 246), verde = Color.FromArgb(63, 200, 90), rojo = Color.FromArgb(240, 82, 82);
+        Color texto = Color.FromArgb(246, 248, 255), gris = Color.FromArgb(148, 162, 196), azul = Color.FromArgb(0, 112, 235), verde = Color.FromArgb(52, 210, 120), rojo = Color.FromArgb(255, 86, 96);
         using (var fT = new Font("Segoe UI", 18, FontStyle.Bold, GraphicsUnit.Pixel))
         using (var fN = new Font("Segoe UI", 14.5f, FontStyle.Bold, GraphicsUnit.Pixel))
         using (var fR = new Font("Segoe UI", 14, FontStyle.Regular, GraphicsUnit.Pixel))
         using (var fS = new Font("Segoe UI", 12.5f, FontStyle.Regular, GraphicsUnit.Pixel))
         {
-            using (var p = new Pen(Color.FromArgb(90, 90, 100), 2)) using (var borde = Dibujo.Redondeado(new RectangleF(1, 1, 438, AltoTotal() - 2), 16)) g.DrawPath(p, borde);
+            using (var p = new Pen(Color.FromArgb(70, 100, 170), 2)) using (var borde = Dibujo.Redondeado(new RectangleF(1, 1, 438, AltoTotal() - 2), 16)) g.DrawPath(p, borde);
             T(g, "Panel rápido", fT, texto, new Rectangle(22, 16, 300, 28), false);
             T(g, "PS + Options", fS, gris, new Rectangle(240, 18, 178, 24), true, true);
 
@@ -6739,7 +6844,7 @@ class PanelRapido : Form
                 new[] { "Modo ahorro", primero != null && AppBandeja.LeerAhorro(primero.Clave) ? "Activado" : "Desactivado", "" },
                 new[] { "Batería encima del juego", "Mostrar / ocultar", "" },
                 new[] { "Volumen de la PC", vol < 0 ? "–" : vol + "%", "<>" },
-                new[] { "Buscar el control", "Vibra y parpadea", "" },
+                new[] { "Encontrar el control", "Vibra y parpadea", "" },
                 new[] { "Al terminar de cargar", OpcionesCargar[Math.Max(0, Math.Min(2, AppBandeja.LeerInt("AlCargar", 0)))], "<>" },
                 new[] { "Apagar el control", "Solo Bluetooth", "" },
                 new[] { "Abrir el programa", "", "" },
@@ -6752,18 +6857,19 @@ class PanelRapido : Form
                 if (s)
                     using (var path = Dibujo.Redondeado(r, 9))
                     {
-                        using (var b = new SolidBrush(Color.FromArgb(50, 76, 141, 246))) g.FillPath(b, path);
-                        using (var p = new Pen(azul, 2)) g.DrawPath(p, path);
+                        using (var b = new SolidBrush(Color.FromArgb(235, 245, 248, 255))) g.FillPath(b, path);
+                        using (var p = new Pen(Color.White, 2)) g.DrawPath(p, path);
                     }
-                T(g, filas[i][0], fN, texto, new Rectangle(r.X + 14, r.Y, 210, r.Height), false);
+                Color oscuro = Color.FromArgb(10, 16, 36);   // sobre la fila blanca elegida
+                T(g, filas[i][0], fN, s ? oscuro : texto, new Rectangle(r.X + 14, r.Y, 210, r.Height), false);
                 string val = filas[i][1];
                 if (filas[i][2] == "<>") val = "‹  " + val + "  ›";
-                T(g, val, fR, s ? texto : gris, new Rectangle(r.X + 200, r.Y, r.Width - 214, r.Height), true, true);
+                T(g, val, fR, s ? oscuro : gris, new Rectangle(r.X + 200, r.Y, r.Width - 214, r.Height), true, true);
                 if (i + Primera == (int)Op.Luz && col >= 0)
                     using (var b = new SolidBrush(Color.FromArgb(255, (col >> 16) & 255, (col >> 8) & 255, col & 255))) g.FillEllipse(b, r.X + 196, r.Y + 13, 14, 14);
                 if (i + Primera == (int)Op.Volumen && vol >= 0)
                 {
-                    using (var b = new SolidBrush(Color.FromArgb(60, 60, 68))) g.FillRectangle(b, r.X + 14, r.Bottom - 6, 180, 3);
+                    using (var b = new SolidBrush(Color.FromArgb(38, 54, 98))) g.FillRectangle(b, r.X + 14, r.Bottom - 6, 180, 3);
                     using (var b = new SolidBrush(azul)) g.FillRectangle(b, r.X + 14, r.Bottom - 6, 180 * vol / 100f, 3);
                 }
                 y += 44;
