@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("2.9.3.0")]
+[assembly: System.Reflection.AssemblyVersion("2.9.4.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -456,6 +456,7 @@ class AppBandeja : ApplicationContext
 
     public bool EsBluetooth(string clave) { Seguimiento s; return seguimiento.TryGetValue(clave, out s) && s.Conectado && s.Bluetooth; }
     CartelFijo cartel;
+    public bool CartelVisible { get { return cartel != null && !cartel.IsDisposed && cartel.Visible2; } }
 
     // Ctrl+Alt+B: muestra u oculta la batería fija encima del juego
     public void AlternarCartel()
@@ -1683,6 +1684,7 @@ class Interfaz
     {
         new[] { "Iniciar con Windows", "0", "arranque inicio encender automatico" },
         new[] { "Atajo Ctrl+Alt+B: batería fija encima del juego", "0", "teclado atajo cartel fijo overlay" },
+        new[] { "Batería sobre el juego", "1", "cartel fijo hora cpu ram juego datos overlay" },
         new[] { "Botón de silencio del control = micrófono de la PC", "0", "mute mic microfono discord silenciar" },
         new[] { "Apagado automático (Bluetooth)", "0", "apagar quieto minutos inactivo" },
         new[] { "Al terminar de cargar (solo la próxima vez)", "0", "suspender apagar pc noche cargado" },
@@ -1813,7 +1815,7 @@ class Interfaz
         if (Categoria == Cat.Config && Busqueda.Length > 0) return Arriba + 56 + Math.Max(1, Math.Min(8, Resultados().Count)) * 46 + 24;
         if (Categoria == Cat.Config)
         {
-            int[] altos = { 160 + 10 + 88 + 10 + 88 + 10 + AltoFila, 64 + 6 * 36 + 10 + 46 + 44, AltoApariencia, 64 + 72 + 8 * 34 + 14, AltoPerfiles(), 96 + 10 + 96 + 10 + AltoNovedades() };
+            int[] altos = { 160 + 10 + 88 + 10 + 88 + 10 + AltoFila, 64 + 6 * 36 + 10 + 46 + 44 + 10 + AltoCartel, AltoApariencia, 64 + 72 + 8 * 34 + 14, AltoPerfiles(), 96 + 10 + 96 + 10 + AltoNovedades() };
             return Arriba + 48 + altos[PestanaConfig] + 24;
         }
         if (Categoria == Cat.Juegos)
@@ -2367,6 +2369,8 @@ class Interfaz
             using (var p = new Pen(CBorde)) g.DrawLine(p, r.X + 20, ly, r.Right - 20, ly);
             FilaChips(g, new Rectangle(r.X + 20, ly + 8, r.Width - 40, 30), "Sonido de los avisos", new[] { "Ninguno", "Suave", "Alerta" },
                 Math.Max(0, Math.Min(2, AppBandeja.LeerInt("SonidoAviso", 0))), op => { AppBandeja.GuardarInt("SonidoAviso", op); SonidoAviso.Sonar(op); if (AlCambiar != null) AlCambiar(); });
+
+            PintarOpcionesCartel(g, new Rectangle(x0, r.Bottom + 10, ancho, AltoCartel));
         }
         else if (PestanaConfig == 2)
         {
@@ -2443,6 +2447,44 @@ class Interfaz
             Boton(g, new Rectangle(ru.Right - 20 - 110 - 8 - 110, ru.Y + 18, 110, 34), "Buscar", false, !Actualizador.Buscando, AlBuscarActualizacion);
 
             PintarNovedades(g, new Rectangle(x0, ru.Bottom + 10, ancho, AltoNovedades()));
+        }
+    }
+
+    // ---- Batería sobre el juego: qué datos muestra ----
+    const int AltoCartel = 64 + 40 + 14;
+    public Action AlAlternarCartel;
+    public Func<bool> CartelVisible;
+
+    void PintarOpcionesCartel(Graphics g, Rectangle r)
+    {
+        Panel(g, r);
+        Texto(g, "Batería sobre el juego", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 300, 22), false);
+        MarcarSi(g, Rectangle.Inflate(r, -6, -2), "Batería sobre el juego");
+        Texto(g, "Con Ctrl+Alt+B o PS + △. Tocá los datos que querés ver:", FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 170, 20), false);
+        bool vis = CartelVisible != null && CartelVisible();
+        Boton(g, new Rectangle(r.Right - 20 - 110, r.Y + 16, 110, 32), vis ? "Ocultar" : "Mostrar", false, true, AlAlternarCartel);
+        // Pastillas que se prenden y apagan (se pueden elegir varias); ocupan justo el ancho de la fila
+        int n = CartelFijo.OpcionesExtra.Length, gap = 6, anchoFila = r.Width - 40;
+        var nat = new float[n]; float suma = 0;
+        for (int i = 0; i < n; i++) { nat[i] = g.MeasureString(CartelFijo.OpcionesExtra[i], FSub).Width + 28; suma += nat[i]; }
+        float sobra = Math.Max(0, anchoFila - gap * (n - 1) - suma) / n;
+        float x = r.X + 20; int y = r.Y + 66;
+        for (int i = 0; i < n; i++)
+        {
+            string t = CartelFijo.OpcionesExtra[i];
+            bool on = CartelFijo.Activo(i);
+            int x1 = (int)Math.Round(x), x2 = i == n - 1 ? r.Right - 20 : (int)Math.Round(x + nat[i] + sobra);
+            var rc = new Rectangle(x1, y, x2 - x1, 30);
+            bool hov = rc.Contains(Mouse);
+            using (var path = Dibujo.Redondeado(rc, 15))
+            {
+                using (var b = new SolidBrush(on ? CAzul : hov ? CSel : CCaja)) g.FillPath(b, path);
+                if (!on) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, (on ? "✓ " : "") + t, FSub, on ? Color.White : CTexto, rc, true);
+            string clave = CartelFijo.ClavesExtra[i]; int pred = i == 0 ? 1 : 0;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(rc, () => { if (AlCambiarAjuste != null) AlCambiarAjuste(clave + "|" + pred); }));
+            x += nat[i] + sobra + gap;
         }
     }
 
@@ -3618,6 +3660,8 @@ class Ventana : Form
         ui.EsBluetooth = clave => app.EsBluetooth(clave);
         ui.AlBuscarControl = clave => app.Buscar(clave);
         ui.AlCambiarBT = encender => RadioBT.Poner(encender);
+        ui.AlAlternarCartel = () => { app.AlternarCartel(); Invalidate(); };
+        ui.CartelVisible = () => app.CartelVisible;
         ui.AlOpcion = (d, op) =>
         {
             if (op == 2) { ui.ClaveDetalle = d.Clave; ui.Categoria = Cat.Detalle; AjustarAlto(); Invalidate(); return; }
@@ -4654,7 +4698,12 @@ class CartelFijo : Form
         StartPosition = FormStartPosition.Manual;
         using (var g = CreateGraphics()) esc = g.DpiX / 96f;
         // Reafirmar cada segundo que siga encima (algunos juegos se ponen arriba)
-        arriba.Tick += (s, e) => { if (IsHandleCreated) SetWindowPos(Handle, ENCIMA, 0, 0, 0, 0, 0x1 | 0x2 | 0x10); };
+        arriba.Tick += (s, e) =>
+        {
+            if (!IsHandleCreated) return;
+            SetWindowPos(Handle, ENCIMA, 0, 0, 0, 0, 0x1 | 0x2 | 0x10);
+            try { Pintar(); } catch (Exception ex) { Registro.Error("Cartel fijo", ex); }   // solo redibuja si algo cambió
+        };
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -4665,7 +4714,7 @@ class CartelFijo : Form
 
     public void Mostrar(List<Dispositivo> lista)
     {
-        datos = lista;
+        datos = lista; firma = "";
         if (!IsHandleCreated) CreateHandle();
         Pintar();
         SetWindowPos(Handle, ENCIMA, Left, Top, Width, Height, 0x10 | 0x40);
@@ -4674,6 +4723,69 @@ class CartelFijo : Form
 
     public void Actualizar(List<Dispositivo> lista) { datos = lista; if (IsHandleCreated && arriba.Enabled) Pintar(); }
 
+    // ---- Datos extra que se pueden elegir (Configuración → Avisos) ----
+    public static readonly string[] OpcionesExtra = { "Hora", "Tiempo restante", "Juego", "CPU y RAM", "Otros aparatos" };
+    public static readonly string[] ClavesExtra = { "CF_Hora", "CF_Restante", "CF_Juego", "CF_PC", "CF_Otros" };
+    public static bool Activo(int i) { return AppBandeja.LeerInt(ClavesExtra[i], i == 0 ? 1 : 0) != 0; }
+
+    [DllImport("kernel32.dll")] static extern bool GetSystemTimes(out long idle, out long kernel, out long user);
+    [StructLayout(LayoutKind.Sequential)] class MEMSTAT { public uint Len = 64, Load; public ulong TotPhys, AvailPhys, TotPage, AvailPage, TotVirt, AvailVirt, AvailExt; }
+    [DllImport("kernel32.dll")] static extern bool GlobalMemoryStatusEx([In, Out] MEMSTAT m);
+    static long uIdle, uKer, uUser; static int cpu = -1;
+
+    static int LeerCpu()
+    {
+        long i, k, u;
+        if (!GetSystemTimes(out i, out k, out u)) return cpu;
+        long di = i - uIdle, dt = (k - uKer) + (u - uUser);
+        if (uKer != 0 && dt > 0) cpu = (int)Math.Round(100.0 * (dt - di) / dt);
+        uIdle = i; uKer = k; uUser = u;
+        return Math.Max(0, Math.Min(100, cpu));
+    }
+
+    static int LeerRam() { var m = new MEMSTAT(); return GlobalMemoryStatusEx(m) ? (int)m.Load : -1; }
+
+    static string Tiempo(int seg)
+    {
+        int min = seg / 60;
+        return min < 60 ? min + " min" : (min / 60) + " h " + (min % 60).ToString("00") + " min";
+    }
+
+    // Filas extra: texto de la izquierda (gris) y valor de la derecha (blanco)
+    public static List<KeyValuePair<string, string>> Extras(List<Dispositivo> datos)
+    {
+        var l = new List<KeyValuePair<string, string>>();
+        try
+        {
+            if (Activo(0)) l.Add(new KeyValuePair<string, string>("Hora", DateTime.Now.ToString("HH:mm")));
+            if (Activo(1))
+                foreach (var d in datos.FindAll(x => x.EsDualSense))
+                {
+                    string v = d.Lleno ? "Carga completa" : d.Cargando ? "Cargando" : string.IsNullOrEmpty(d.Restante) ? "Calculando..." : d.Restante.Replace("Quedan ", "");
+                    l.Add(new KeyValuePair<string, string>("Le queda" + (datos.FindAll(x => x.EsDualSense).Count > 1 ? " (" + d.Nombre + ")" : ""), v));
+                }
+            if (Activo(2))
+            {
+                string nombre, ruta, exe = Juegos.Adelante(out nombre, out ruta);
+                JuegoInfo j;
+                if (Juegos.EsJuegoPosible(exe) && Juegos.Lista.TryGetValue(exe, out j))
+                    l.Add(new KeyValuePair<string, string>(j.Nombre ?? nombre ?? exe, "Hoy " + Tiempo(j.Hoy)));
+            }
+            if (Activo(3))
+            {
+                l.Add(new KeyValuePair<string, string>("CPU", LeerCpu() + "%"));
+                int ram = LeerRam(); if (ram >= 0) l.Add(new KeyValuePair<string, string>("RAM", ram + "%"));
+            }
+            if (Activo(4))
+                foreach (var d in datos.FindAll(x => !x.EsDualSense && !x.Desconectado))
+                    l.Add(new KeyValuePair<string, string>(d.Nombre, d.Porcentaje + "%"));
+        }
+        catch (Exception ex) { Registro.Error("Cartel fijo (datos)", ex); }
+        return l;
+    }
+
+    string firma = "";
+
     public void Ocultar() { arriba.Stop(); if (IsHandleCreated) SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x80); }
 
     public bool Visible2 { get { return arriba.Enabled; } }
@@ -4681,7 +4793,15 @@ class CartelFijo : Form
     void Pintar()
     {
         var controles = datos.FindAll(d => d.EsDualSense);
-        using (var bmp = Dibujar(controles, esc))
+        var extras = Extras(datos);
+        var sb = new StringBuilder();
+        foreach (var d in controles) sb.Append(d.Nombre).Append(d.Porcentaje).Append(d.Cargando).Append(d.Lleno).Append('|');
+        foreach (var x in extras) sb.Append(x.Key).Append(x.Value).Append('|');
+        sb.Append(Screen.FromHandle(GetForegroundWindow()).Bounds);
+        string f = sb.ToString();
+        if (f == firma) return;
+        firma = f;
+        using (var bmp = Dibujar(controles, esc, extras))
         {
             var pant = Screen.FromHandle(GetForegroundWindow()).Bounds;
             int m = (int)(16 * esc);
@@ -4699,10 +4819,14 @@ class CartelFijo : Form
         }
     }
 
-    public static Bitmap Dibujar(List<Dispositivo> controles, float esc)
+    public static Bitmap Dibujar(List<Dispositivo> controles, float esc) { return Dibujar(controles, esc, new List<KeyValuePair<string, string>>()); }
+
+    const int AltoExtra = 24;
+    public static Bitmap Dibujar(List<Dispositivo> controles, float esc, List<KeyValuePair<string, string>> extras)
     {
         int filas = Math.Max(1, controles.Count);
-        int W = (int)(230 * esc), H = (int)((14 + filas * 40) * esc);
+        int altoExtras = extras.Count == 0 ? 0 : 8 + extras.Count * AltoExtra;
+        int W = (int)(230 * esc), H = (int)((14 + filas * 40 + altoExtras) * esc);
         var bmp = new Bitmap(W, H, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
         {
@@ -4710,7 +4834,7 @@ class CartelFijo : Form
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.Clear(Color.Transparent);
-            using (var p = Dibujo.Redondeado(new RectangleF(0.5f, 0.5f, 229, 13 + filas * 40), 10))
+            using (var p = Dibujo.Redondeado(new RectangleF(0.5f, 0.5f, 229, 13 + filas * 40 + altoExtras), 10))
             {
                 using (var b = new SolidBrush(Color.FromArgb(225, 22, 22, 26))) g.FillPath(b, p);
                 using (var pen = new Pen(Color.FromArgb(90, 255, 255, 255))) g.DrawPath(pen, p);
@@ -4718,6 +4842,7 @@ class CartelFijo : Form
             using (var fn = new Font("Segoe UI", 13, FontStyle.Bold, GraphicsUnit.Pixel))
             using (var fp = new Font("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel))
             {
+                DibujarExtras(g, extras, 7 + filas * 40);
                 if (controles.Count == 0)
                 {
                     using (var b = new SolidBrush(Color.FromArgb(200, 200, 206))) g.DrawString("DualSense no conectado", fn, b, 14, 18);
@@ -4742,6 +4867,26 @@ class CartelFijo : Form
             }
         }
         return bmp;
+    }
+
+    static void DibujarExtras(Graphics g, List<KeyValuePair<string, string>> extras, int y)
+    {
+        if (extras.Count == 0) return;
+        using (var p = new Pen(Color.FromArgb(50, 255, 255, 255))) g.DrawLine(p, 14, y + 2, 216, y + 2);
+        y += 8;
+        using (var fl = new Font("Segoe UI", 12, FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var fv = new Font("Segoe UI", 12, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var gris = new SolidBrush(Color.FromArgb(175, 175, 185)))
+        using (var blanco = new SolidBrush(Color.White))
+        using (var izq = new StringFormat { LineAlignment = StringAlignment.Center, Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
+        using (var der = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center, FormatFlags = StringFormatFlags.NoWrap })
+            foreach (var x in extras)
+            {
+                float anchoV = g.MeasureString(x.Value, fv).Width;
+                g.DrawString(x.Key, fl, gris, new RectangleF(14, y, 202 - anchoV - 8, AltoExtra), izq);
+                g.DrawString(x.Value, fv, blanco, new RectangleF(14, y, 202, AltoExtra), der);
+                y += AltoExtra;
+            }
     }
 
     protected override void OnFormClosed(FormClosedEventArgs e) { arriba.Stop(); arriba.Dispose(); base.OnFormClosed(e); }
@@ -5422,7 +5567,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "2.9.3";
+    public const string Version = "2.9.4";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -5586,9 +5731,14 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "La batería sobre el juego ahora puede mostrar más datos.",
+            "Hora, tiempo restante, tiempo jugado hoy, CPU y RAM, y otros aparatos.",
+            "Se eligen en Configuración → Avisos → Batería sobre el juego."
+        },
         new[] {
             "Arreglado: al minimizar y volver a abrir, la ventana aparecía corrida.",
             "Si la ventana queda en parte fuera de la pantalla, vuelve sola adentro.",
