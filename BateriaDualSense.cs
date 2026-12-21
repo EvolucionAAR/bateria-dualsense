@@ -2569,7 +2569,7 @@ class Interfaz
 
         // Nombre y detalle
         int xt = caja.Right + 16, anchoTexto = xb - xt - 30;
-        string sub = (SinTipo ? "" : Tipos[d.Categoria] + " · ") + d.Conexion + (d.Lleno ? " · Carga completa" : d.Cargando ? " · Cargando" : "");
+        string sub = (SinTipo ? "" : Tipos[d.Categoria] + " · ") + d.Conexion + (d.Lleno ? " · Completa" : d.Cargando ? " · Cargando" : "");
         Texto(g, d.Nombre, FNombreGrande, fantasma ? CGris : CTexto, new Rectangle(xt, r.Y + 17, anchoTexto, 24), false);
         Texto(g, sub, FSub, d.Cargando || d.Lleno ? CVerde : CGris, new Rectangle(xt, r.Y + 44, anchoTexto, 20), false);
     }
