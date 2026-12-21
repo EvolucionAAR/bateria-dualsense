@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.0.0.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.1.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -843,17 +843,20 @@ class AppBandeja : ApplicationContext
     // ---- Estabilizar el porcentaje (el control lo calcula por voltaje y salta al enchufar/desenchufar) ----
     static void Estabilizar(EstadoControl e, Seguimiento s)
     {
-        if (e.Lleno) { s.Mostrado = 100; s.Candidato = -1; e.Porcentaje = 100; return; }
-        int p = e.Porcentaje;
+        // "Carga completa": al instante solo si ya estaba en 90% o más; si no, se confirma 30 s como cualquier salto
+        if (e.Lleno && (s.Mostrado < 0 || s.Mostrado >= 90)) { s.Mostrado = 100; s.Candidato = -1; e.Porcentaje = 100; return; }
+        int p = e.Lleno ? 100 : e.Porcentaje;
         if (s.Mostrado < 0) { s.Mostrado = p; s.Candidato = -1; return; }   // primera lectura
 
+        bool cargando = e.Cargando || e.Lleno;
         bool valido = p != s.Mostrado
-            && !(e.Cargando && p < s.Mostrado)     // cargando: no baja
-            && !(!e.Cargando && p > s.Mostrado);   // descargando: no sube
+            && !(cargando && p < s.Mostrado)     // cargando: no baja
+            && !(!cargando && p > s.Mostrado);   // descargando: no sube
         if (!valido) s.Candidato = -1;
         else if (s.Candidato != p) { s.Candidato = p; s.CandidatoDesde = DateTime.Now; }
         else if ((DateTime.Now - s.CandidatoDesde).TotalSeconds >= 30) { s.Mostrado = p; s.Candidato = -1; }
         e.Porcentaje = s.Mostrado;
+        if (e.Lleno && s.Mostrado < 100) { e.Lleno = false; e.Cargando = true; }   // todavía sin confirmar: se muestra "cargando"
     }
 
     // Color que corresponde según la opción elegida (-2 = según la batería)
@@ -6367,7 +6370,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.0.0";
+    public const string Version = "3.0.1";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6531,9 +6534,13 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Arreglado: al enchufar el control, a veces saltaba a 100% al instante.",
+            "Ahora muestra la batería real mientras carga y llega a 100% cuando de verdad se llena."
+        },
         new[] {
             "Nuevo diseño estilo PlayStation: azul noche, brillos suaves y detalles en blanco.",
             "Menú más simple, con los dispositivos agrupados por tipo.",
@@ -7097,8 +7104,10 @@ static class DualSense
                 Ruta = ruta,
                 Clave = inf.Clave,
                 Puerto = bluetooth ? null : PuertoUSB.Detectar(ruta),
-                Cargando = ultimoEstado == 0x1,
-                Lleno = ultimoEstado == 0x2,
+                // Al enchufarlo, a veces el control manda "carga completa" un instante aunque no esté lleno:
+                // solo se cree si además informa 90% o más; si no, se toma como "cargando"
+                Cargando = ultimoEstado == 0x1 || (ultimoEstado == 0x2 && nivel < 9),
+                Lleno = ultimoEstado == 0x2 && nivel >= 9,
                 Entrada = entrada
             };
             e.Porcentaje = e.Lleno ? 100 : Math.Max(5, Math.Min(100, nivel * 10));
