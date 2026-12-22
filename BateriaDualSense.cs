@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.0.1.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.2.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -961,19 +961,21 @@ class AppBandeja : ApplicationContext
         }
         else if (!completo && e.Porcentaje < 100) s.AvisoCompleto = false;
 
-        // Carga lenta: después de 40 min cargando, si va a menos de la mitad de lo normal
+        // Carga lenta: solo si empezó con poca batería, ya pasó 1 hora y lo que subió es menos de la mitad
+        // de lo esperado. Se evita la parte final (más de 80%), donde todos los controles cargan más despacio,
+        // y se pide una diferencia de al menos 20 puntos, porque el control informa la batería de a 10%.
         var ca = Cargas.Actual(e.Clave);
-        if (ca != null && e.Cargando && !e.Lleno)
+        if (ca != null && e.Cargando && !e.Lleno && ca.Desde <= 60 && e.Porcentaje < 80)
         {
             double min = (DateTime.Now - ca.Inicio).TotalMinutes;
             int cant; double normal = Cargas.MinutosCompleta(Cargas.De(e.Clave), out cant);
             double velNormal = cant >= 2 && normal > 0 ? 100 / normal : 100 / 180.0;      // % por minuto (3 h si no hay datos)
-            double vel = min > 0 ? (e.Porcentaje - ca.Desde) / min : 0;
-            if (min >= 40 && vel < velNormal * 0.5 && !s.AvisoLento)
+            double esperado = velNormal * min, subio = e.Porcentaje - ca.Desde;
+            if (min >= 60 && esperado >= 20 && subio < esperado * 0.5 && !s.AvisoLento)
             {
                 s.AvisoLento = true;
                 if (LeerInt("AvisoLento", 1) != 0)
-                    try { AvisoFlotante.Mostrar("Carga lenta: " + e.Nombre, "Carga más lento de lo normal. Probá otro cable o puerto.", 0); } catch { }
+                    try { AvisoFlotante.Mostrar("Carga lenta: " + e.Nombre, "Carga más lento de lo normal. Probá con otro cable o puerto USB.", 0); } catch { }
             }
         }
         else s.AvisoLento = false;
@@ -4654,7 +4656,12 @@ class AvisoFlotante : Form
     // tipo: 0 batería baja (amarillo), 1 muy baja (rojo), 2 carga completa (verde), 3 carga prolongada (azul)
     public static Bitmap Dibujar(string titulo, string detalle, int tipo, float esc)
     {
-        int W = (int)(360 * esc), H = (int)(84 * esc);
+        // Si el detalle no entra en una línea, el aviso crece para mostrarlo en dos (nunca se corta)
+        int alto = 84;
+        using (var tmp = new Bitmap(1, 1)) using (var gm = Graphics.FromImage(tmp))
+        using (var fdm = new Font("Segoe UI", 13.5f, FontStyle.Regular, GraphicsUnit.Pixel))
+            if (gm.MeasureString(detalle ?? "", fdm).Width > 262) alto = 102;
+        int W = (int)(360 * esc), H = (int)(alto * esc);
         var bmp = new Bitmap(W, H, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
         {
@@ -4662,22 +4669,23 @@ class AvisoFlotante : Form
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.Clear(Color.Transparent);
-            using (var p = Dibujo.Redondeado(new RectangleF(0.5f, 0.5f, 359, 83), 12))
+            using (var p = Dibujo.Redondeado(new RectangleF(0.5f, 0.5f, 359, alto - 1), 12))
             {
-                using (var b = new LinearGradientBrush(new RectangleF(0, -1, 360, 86), Color.FromArgb(250, 22, 34, 68), Color.FromArgb(250, 12, 19, 42), LinearGradientMode.Vertical)) g.FillPath(b, p);
+                using (var b = new LinearGradientBrush(new RectangleF(0, -1, 360, alto + 2), Color.FromArgb(250, 22, 34, 68), Color.FromArgb(250, 12, 19, 42), LinearGradientMode.Vertical)) g.FillPath(b, p);
                 using (var pen = new Pen(Color.FromArgb(60, 86, 150), 1f)) g.DrawPath(pen, p);
             }
             // Ícono: pila con poca carga
             Color acento = tipo == 1 ? Color.FromArgb(232, 64, 64) : tipo == 2 ? Color.FromArgb(46, 160, 80) : tipo == 3 ? Color.FromArgb(50, 120, 230) : Color.FromArgb(240, 170, 0);
-            using (var p = Dibujo.Redondeado(new RectangleF(16, 18, 48, 48), 10)) using (var b = new SolidBrush(acento)) g.FillPath(b, p);
+            float dy = (alto - 84) / 2f;   // el ícono queda centrado aunque el aviso crezca
+            using (var p = Dibujo.Redondeado(new RectangleF(16, 18 + dy, 48, 48), 10)) using (var b = new SolidBrush(acento)) g.FillPath(b, p);
             using (var pen = new Pen(Color.White, 2.2f))
             {
-                g.DrawRectangle(pen, 26, 34, 24, 16);
+                g.DrawRectangle(pen, 26, 34 + dy, 24, 16);
             }
             using (var b = new SolidBrush(Color.White))
             {
-                g.FillRectangle(b, 51.5f, 38.5f, 3, 7);
-                g.FillRectangle(b, 29, 37, tipo >= 2 ? 19 : 6, 10); // nivel de la pila
+                g.FillRectangle(b, 51.5f, 38.5f + dy, 3, 7);
+                g.FillRectangle(b, 29, 37 + dy, tipo >= 2 ? 19 : 6, 10); // nivel de la pila
             }
             // Textos
             using (var ft = new Font("Segoe UI", 16, FontStyle.Bold, GraphicsUnit.Pixel))
@@ -4687,7 +4695,9 @@ class AvisoFlotante : Form
             using (var sf = new StringFormat { Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap })
             {
                 g.DrawString(titulo, ft, bt, new RectangleF(80, 20, 264, 24), sf);
-                g.DrawString(detalle, fd, bd, new RectangleF(80, 45, 264, 22), sf);
+                if (alto == 84) g.DrawString(detalle, fd, bd, new RectangleF(80, 45, 264, 22), sf);
+                else using (var sf2 = new StringFormat { Trimming = StringTrimming.EllipsisWord })
+                    g.DrawString(detalle, fd, bd, new RectangleF(80, 45, 266, 40), sf2);
             }
         }
         return bmp;
@@ -6370,7 +6380,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.0.1";
+    public const string Version = "3.0.2";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6534,9 +6544,14 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Arreglado: el aviso de carga lenta aparecía aunque el control cargara bien.",
+            "Ahora solo avisa si empezó con poca batería, pasó 1 hora y subió mucho menos de lo normal.",
+            "Los avisos ya no cortan el texto: si es largo, se muestran en dos líneas."
+        },
         new[] {
             "Arreglado: al enchufar el control, a veces saltaba a 100% al instante.",
             "Ahora muestra la batería real mientras carga y llega a 100% cuando de verdad se llena."
