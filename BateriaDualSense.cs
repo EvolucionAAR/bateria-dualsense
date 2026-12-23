@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.0.6.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.7.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -6459,7 +6459,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.0.6";
+    public const string Version = "3.0.7";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6623,9 +6623,14 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Panel rápido: con los widgets visibles, debajo aparecen sus opciones.",
+            "Se prenden y apagan ahí mismo: hora, clima, recursos de la PC, dólar y tiempo de juego.",
+            "También se cambia el estilo de los widgets con ← y →."
+        },
         new[] {
             "Panel rápido: cada opción tiene su dibujito para encontrarla más rápido.",
             "La batería sobre el juego ahora se llama Widgets sobre el juego, en toda la app."
@@ -6755,14 +6760,33 @@ class PanelRapido : Form
 
     readonly AppBandeja app;
     IntPtr anterior;
-    int sel = 1;
+    int sel = 0;   // posición en Filas()
     float esc = 1;
     DateTime confirmarApagar = DateTime.MinValue;
     string mensaje; DateTime mensajeHasta;
 
     // Opciones del panel (la 0 es el encabezado con la batería)
     enum Op { Perfil = 1, Luz, Ahorro, Cartel, Volumen, Buscar, AlCargar, Apagar, Abrir, Cerrar }
-    const int Primera = 1, Ultima = 10;
+    // Debajo de "Widgets sobre el juego", cuando están visibles, aparecen sus opciones (códigos 100 + n)
+    const int Sub = 100;
+    static readonly string[] SubNombres = { "Hora", "Clima", "Recursos de la PC", "Dólar", "Tiempo de juego", "Estilo" };
+    static readonly string[] SubClaves = { "CF_Hora", "CF_Clima", "CF_PC", "CF_Dolar", "CF_Juego", "CF_Estilo" };
+    static readonly string[] SubIconos = { "\uF017", "\uF6C4", "\uF2DB", "\uF53A", "\uF11B", "\uF009" };
+    const int AltoFila = 44, AltoSub = 34;
+
+    // Filas que se ven ahora, en orden
+    List<int> Filas()
+    {
+        var l = new List<int>();
+        for (int i = 1; i <= 10; i++)
+        {
+            l.Add(i);
+            if (i == (int)Op.Cartel && app.CartelVisible) for (int k = 0; k < SubNombres.Length; k++) l.Add(Sub + k);
+        }
+        return l;
+    }
+    int Actual() { var l = Filas(); sel = Math.Max(0, Math.Min(sel, l.Count - 1)); return l[sel]; }
+    void ElegirCodigo(int codigo) { int i = Filas().IndexOf(codigo); if (i >= 0) sel = i; }
     static readonly string[] OpcionesCargar = { "Nada", "Suspender PC", "Apagar PC" };
     static readonly int[] Luces = { -1, -2, 0xFF0000, 0xFF6A00, 0xFFD000, 0x00FF40, 0x00D0FF, 0x0040FF, 0x8A00FF, 0xFF00A0 };
     static readonly string[] NombresLuces = { "Original", "Según batería", "Rojo", "Naranja", "Amarillo", "Verde", "Celeste", "Azul", "Violeta", "Rosa" };
@@ -6780,12 +6804,29 @@ class PanelRapido : Form
         using (var g = CreateGraphics()) esc = g.DpiX / 96f;
         Size = new Size((int)(440 * esc), (int)(AltoTotal() * esc));
         var reloj = new System.Windows.Forms.Timer { Interval = 500 };
-        reloj.Tick += (s, e) => Invalidate();   // refrescar batería y volumen
+        reloj.Tick += (s, e) => { if (Visible) AjustarTamano(); Invalidate(); };   // refrescar batería, volumen y filas
         reloj.Start();
         FormClosed += (s, e) => reloj.Dispose();
     }
 
-    int AltoTotal() { return 66 + Math.Max(1, Controles().Count) * 30 + 12 + (Ultima - Primera + 1) * 44 + 46; }
+    int AltoTotal()
+    {
+        int h = 0; foreach (int c in Filas()) h += c >= Sub ? AltoSub : AltoFila;
+        return 66 + Math.Max(1, Controles().Count) * 30 + 12 + h + 46;
+    }
+
+    // Si aparecen o desaparecen filas, el panel cambia de alto (queda centrado)
+    void AjustarTamano()
+    {
+        int alto = (int)(AltoTotal() * esc);
+        if (alto == Height) return;
+        int centro = Top + Height / 2;
+        Size = new Size((int)(440 * esc), alto);
+        Top = centro - alto / 2;
+        var vieja = Region;
+        using (var forma = Dibujo.Redondeado(new RectangleF(0, 0, Width, Height), 16 * esc)) Region = new Region(forma);
+        if (vieja != null) vieja.Dispose();
+    }
     List<Dispositivo> Controles() { return app.Ultimos.FindAll(d => d.EsDualSense); }
 
     public void Abrir()
@@ -6802,7 +6843,7 @@ class PanelRapido : Form
         keybd_event(0x12, 0, 0, UIntPtr.Zero); keybd_event(0x12, 0, 2, UIntPtr.Zero);
         SetForegroundWindow(Handle);
         Activate();
-        sel = Primera;
+        sel = 0;
         Invalidate();
     }
 
@@ -6818,13 +6859,20 @@ class PanelRapido : Form
         if (!Visible) return;
         switch (cual)
         {
-            case "arriba": sel = sel <= Primera ? Ultima : sel - 1; break;
-            case "abajo": sel = sel >= Ultima ? Primera : sel + 1; break;
+            case "arriba": { int n = Filas().Count; sel = sel <= 0 ? n - 1 : sel - 1; break; }
+            case "abajo": { int n = Filas().Count; sel = sel >= n - 1 ? 0 : sel + 1; break; }
             case "izq": Cambiar(-1); break;
             case "der": Cambiar(+1); break;
             case "x": Elegir(); break;
             case "o": Cerrar(); return;
-            case "triangulo": app.AlternarCartel(); Aviso(app.CartelVisible ? "Widgets sobre el juego: visibles" : "Widgets sobre el juego: ocultos"); break;
+            case "triangulo":
+            {
+                int antes = Actual();
+                app.AlternarCartel(); Aviso(app.CartelVisible ? "Widgets sobre el juego: visibles" : "Widgets sobre el juego: ocultos");
+                if (antes >= Sub) antes = (int)Op.Cartel;   // si estaba en una opción que se oculta, queda en Widgets
+                ElegirCodigo(antes); AjustarTamano();
+                break;
+            }
             case "cuadrado": foreach (var d in Controles()) app.Buscar(d.Clave); Aviso("El control vibra y parpadea"); break;
         }
         Invalidate();
@@ -6844,14 +6892,20 @@ class PanelRapido : Form
         base.OnMouseClick(e);
         int y = (int)(e.Y / esc);
         int ini = 66 + Math.Max(1, Controles().Count) * 30 + 12;
-        int fila = (y - ini) / 44 + Primera;
-        if (y >= ini && fila >= Primera && fila <= Ultima)
+        var l = Filas(); int yy = ini;
+        for (int i = 0; i < l.Count; i++)
         {
-            sel = fila;
-            float x = e.X / esc;
-            if ((sel == (int)Op.Perfil || sel == (int)Op.Luz || sel == (int)Op.Volumen || sel == (int)Op.AlCargar) && x > 230) Cambiar(x > 380 ? +1 : x < 260 ? -1 : +1);
-            else Elegir();
-            Invalidate();
+            int h = l[i] >= Sub ? AltoSub : AltoFila;
+            if (y >= yy && y < yy + h)
+            {
+                sel = i;
+                float x = e.X / esc; int c = l[i];
+                if ((c == (int)Op.Perfil || c == (int)Op.Luz || c == (int)Op.Volumen || c == (int)Op.AlCargar || c == Sub + 5) && x > 230) Cambiar(x > 380 ? +1 : x < 260 ? -1 : +1);
+                else Elegir();
+                Invalidate();
+                break;
+            }
+            yy += h;
         }
     }
 
@@ -6860,7 +6914,15 @@ class PanelRapido : Form
     void Cambiar(int dir)
     {
         var ctl = Controles();
-        switch ((Op)sel)
+        int cod = Actual();
+        if (cod == Sub + 5)   // estilo de los widgets
+        {
+            int n = Widgets.Estilos.Length, e = AppBandeja.LeerInt("CF_Estilo", 1);
+            AppBandeja.GuardarInt("CF_Estilo", ((e + dir) % n + n) % n);
+            return;
+        }
+        if (cod >= Sub) { Elegir(); return; }
+        switch ((Op)cod)
         {
             case Op.Perfil:
             {
@@ -6895,7 +6957,18 @@ class PanelRapido : Form
     void Elegir()
     {
         var ctl = Controles();
-        switch ((Op)sel)
+        int cod = Actual();
+        if (cod >= Sub)
+        {
+            int k = cod - Sub;
+            if (k == 5) { Cambiar(+1); return; }
+            int pred = k == 0 ? 1 : 0;
+            bool on = AppBandeja.LeerInt(SubClaves[k], pred) != 0;
+            AppBandeja.GuardarInt(SubClaves[k], on ? 0 : 1);
+            Aviso(SubNombres[k] + (on ? ": oculto" : ": visible"));
+            return;
+        }
+        switch ((Op)cod)
         {
             case Op.Perfil: case Op.Luz: case Op.Volumen: case Op.AlCargar: Cambiar(+1); break;
             case Op.Ahorro:
@@ -6904,7 +6977,7 @@ class PanelRapido : Form
                 foreach (var d in ctl) AppBandeja.GuardarAhorro(d.Clave, nuevo);
                 app.ReaplicarTodas();
                 break;
-            case Op.Cartel: app.AlternarCartel(); break;
+            case Op.Cartel: Boton("triangulo"); return;
             case Op.Buscar: foreach (var d in ctl) app.Buscar(d.Clave); Aviso("El control vibra y parpadea"); break;
             case Op.Apagar:
             {
@@ -6972,31 +7045,68 @@ class PanelRapido : Form
                 new[] { "Abrir el programa", "", "" },
                 new[] { "Cerrar el panel", "○", "" },
             };
-            for (int i = 0; i < filas.Length; i++)
+            var lista = Filas();
+            int actual = Actual();
+            Color oscuro = Color.FromArgb(10, 16, 36);   // sobre la fila blanca elegida
+            foreach (int cod in lista)
             {
+                bool s = cod == actual;
+                if (cod >= Sub)
+                {
+                    // Opción de los widgets: más chica y corrida a la derecha, con su interruptor
+                    int k = cod - Sub;
+                    var rs = new Rectangle(40, y, 388, AltoSub - 4);
+                    if (s)
+                        using (var path = Dibujo.Redondeado(rs, 8))
+                        {
+                            using (var b = new SolidBrush(Color.FromArgb(235, 245, 248, 255))) g.FillPath(b, path);
+                            using (var pe = new Pen(Color.White, 2)) g.DrawPath(pe, path);
+                        }
+                    else using (var pe = new Pen(Color.FromArgb(60, 110, 165, 255), 2)) g.DrawLine(pe, 30, y + 2, 30, y + AltoSub - 6);   // guía: son parte de Widgets
+                    Iconos.Dibujar(g, SubIconos[k], 13, s ? oscuro : Color.FromArgb(40, 205, 175), new RectangleF(rs.X + 10, rs.Y, 20, rs.Height));
+                    T(g, SubNombres[k], fS, s ? oscuro : texto, new Rectangle(rs.X + 38, rs.Y, 200, rs.Height), false);
+                    if (k == 5)
+                    {
+                        int est = Math.Max(0, Math.Min(Widgets.Estilos.Length - 1, AppBandeja.LeerInt("CF_Estilo", 1)));
+                        T(g, "‹  " + Widgets.Estilos[est] + "  ›", fS, s ? oscuro : gris, new Rectangle(rs.X + 180, rs.Y, rs.Width - 192, rs.Height), true, true);
+                    }
+                    else
+                    {
+                        bool on = AppBandeja.LeerInt(SubClaves[k], k == 0 ? 1 : 0) != 0;
+                        var sw = new RectangleF(rs.Right - 12 - 34, rs.Y + (rs.Height - 18) / 2f, 34, 18);
+                        using (var path = Dibujo.Redondeado(sw, 9))
+                        {
+                            using (var b = new SolidBrush(on ? azul : Color.FromArgb(38, 54, 98))) g.FillPath(b, path);
+                            if (!on) using (var pe = new Pen(Color.FromArgb(90, 110, 160))) g.DrawPath(pe, path);
+                        }
+                        float cx = on ? sw.Right - 15 : sw.X + 3;
+                        using (var b = new SolidBrush(Color.White)) g.FillEllipse(b, cx, sw.Y + 3, 12, 12);
+                    }
+                    y += AltoSub;
+                    continue;
+                }
+                int i = cod - 1;
                 var r = new Rectangle(12, y, 416, 40);
-                bool s = sel == i + Primera;
                 if (s)
                     using (var path = Dibujo.Redondeado(r, 9))
                     {
                         using (var b = new SolidBrush(Color.FromArgb(235, 245, 248, 255))) g.FillPath(b, path);
-                        using (var p = new Pen(Color.White, 2)) g.DrawPath(p, path);
+                        using (var pe = new Pen(Color.White, 2)) g.DrawPath(pe, path);
                     }
-                Color oscuro = Color.FromArgb(10, 16, 36);   // sobre la fila blanca elegida
                 // Dibujito de cada opción, para encontrarla más rápido
                 Iconos.Dibujar(g, IconosFilas[Math.Min(i, IconosFilas.Length - 1)], 15, s ? oscuro : Color.FromArgb(110, 165, 255), new RectangleF(r.X + 12, r.Y, 22, r.Height));
                 T(g, filas[i][0], fN, s ? oscuro : texto, new Rectangle(r.X + 42, r.Y, 200, r.Height), false);
                 string val = filas[i][1];
                 if (filas[i][2] == "<>") val = "‹  " + val + "  ›";
                 T(g, val, fR, s ? oscuro : gris, new Rectangle(r.X + 200, r.Y, r.Width - 214, r.Height), true, true);
-                if (i + Primera == (int)Op.Luz && col >= 0)
+                if (cod == (int)Op.Luz && col >= 0)
                     using (var b = new SolidBrush(Color.FromArgb(255, (col >> 16) & 255, (col >> 8) & 255, col & 255))) g.FillEllipse(b, r.X + 196, r.Y + 13, 14, 14);
-                if (i + Primera == (int)Op.Volumen && vol >= 0)
+                if (cod == (int)Op.Volumen && vol >= 0)
                 {
                     using (var b = new SolidBrush(Color.FromArgb(38, 54, 98))) g.FillRectangle(b, r.X + 42, r.Bottom - 6, 160, 3);
                     using (var b = new SolidBrush(azul)) g.FillRectangle(b, r.X + 42, r.Bottom - 6, 160 * vol / 100f, 3);
                 }
-                y += 44;
+                y += AltoFila;
             }
 
             // Pie: ayuda o mensaje
