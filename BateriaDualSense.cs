@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.0.4.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.5.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -645,6 +645,9 @@ class AppBandeja : ApplicationContext
         catch { }
     }
 
+    readonly Dictionary<string, DateTime> mantenido = new Dictionary<string, DateTime>();
+    DateTime ultimaRepeticion = DateTime.MinValue;
+
     void RevisarPanel(string clave, DualSense.EnVivo l)
     {
         int hat = l.B0 & 0x0F;
@@ -652,7 +655,8 @@ class AppBandeja : ApplicationContext
               | ((hat == 5 || hat == 6 || hat == 7) ? 4 : 0) | ((hat == 1 || hat == 2 || hat == 3) ? 8 : 0)
               | ((l.B0 & 0x20) != 0 ? 16 : 0) | ((l.B0 & 0x40) != 0 ? 32 : 0)
               | ((l.B1 & 0x20) != 0 ? 64 : 0) | ((l.B1 & 0x10) != 0 ? 128 : 0)    // 128 = Create
-              | ((l.B0 & 0x80) != 0 ? 256 : 0);                                      // 256 = △
+              | ((l.B0 & 0x80) != 0 ? 256 : 0)                                       // 256 = △
+              | ((l.B0 & 0x10) != 0 ? 512 : 0);                                      // 512 = □
         // La palanca izquierda también sirve para moverse
         if (l.LY < 50) m |= 1; if (l.LY > 205) m |= 2; if (l.LX < 50) m |= 4; if (l.LX > 205) m |= 8;
         int antes; panelAnterior.TryGetValue(clave, out antes); panelAnterior[clave] = m;
@@ -661,6 +665,19 @@ class AppBandeja : ApplicationContext
         if ((m & 128) != 0 && (nuevos & 64) != 0) { AlternarPanel(); return; }   // Create + Options
         if ((m & 128) != 0 && (nuevos & 256) != 0) { AlternarCartel(); return; } // Create + △: funciona siempre, como el panel
         if (panel == null || panel.IsDisposed || !panel.Visible || (m & 128) != 0) return;
+        // Botones rápidos dentro del panel: △ batería en el juego, □ encontrar el control
+        if ((nuevos & 256) != 0) { panel.Boton("triangulo"); return; }
+        if ((nuevos & 512) != 0) { panel.Boton("cuadrado"); return; }
+        // Mantener ↑ o ↓ apretado recorre la lista rápido
+        int dir = m & 3;
+        if (dir != 0 && (nuevos & 3) == 0)
+        {
+            DateTime desde; mantenido.TryGetValue(clave, out desde);
+            if (desde != DateTime.MinValue && (DateTime.Now - desde).TotalMilliseconds > 380 && (DateTime.Now - ultimaRepeticion).TotalMilliseconds > 110)
+            { ultimaRepeticion = DateTime.Now; panel.Boton((dir & 1) != 0 ? "arriba" : "abajo"); }
+        }
+        if ((nuevos & 3) != 0) mantenido[clave] = DateTime.Now;
+        if (dir == 0) mantenido.Remove(clave);
         if ((nuevos & 1) != 0) panel.Boton("arriba");
         if ((nuevos & 2) != 0) panel.Boton("abajo");
         if ((nuevos & 4) != 0) panel.Boton("izq");
@@ -1924,6 +1941,7 @@ static class DatosCartel
         public string Icono;         // letra de la fuente de íconos
         public string Etiqueta, Valor, Sub;
         public int ColorSub;         // 0 normal, 1 verde (sube), 2 rojo (baja)
+        public string IconoExtra, ValorExtra;   // hora + clima: ícono y temperatura a la derecha
     }
 
     // Íconos (Font Awesome, incluida dentro del programa)
@@ -1970,7 +1988,14 @@ static class DatosCartel
             ActualizarRed();
 
             var controles = datos.FindAll(x => x.EsDualSense);
-            if (Activo("CF_Hora")) add(0, IcReloj, "Hora", DateTime.Now.ToString("HH:mm"), null, 0);
+            // La hora lleva el clima al lado (si el clima está prendido, va adentro de la misma tarjeta)
+            bool climaEnHora = Activo("CF_Hora") && Activo("CF_Clima");
+            if (Activo("CF_Hora"))
+            {
+                if (climaEnHora) l.Add(new Ficha { Grupo = 0, Icono = IcReloj, Etiqueta = ciudad ?? "Hora", Valor = DateTime.Now.ToString("HH:mm"),
+                    Sub = climaTemp != null ? climaTemp + (climaCielo != null ? " · " + climaCielo : "") : "Buscando clima...", IconoExtra = codClima >= 0 ? IcClima(codClima) : IcSolNube, ValorExtra = climaTemp });
+                else add(0, IcReloj, "Hora", DateTime.Now.ToString("HH:mm"), null, 0);
+            }
             if (Activo("CF_Fecha"))
             {
                 string dia = DateTime.Now.ToString("dddd", AR);
@@ -2001,7 +2026,7 @@ static class DatosCartel
                 else add(1, IcPausa, "Próxima pausa", "Sin jugar", null, 0);
             }
 
-            if (Activo("CF_Clima")) add(2, codClima >= 0 ? IcClima(codClima) : IcSolNube, ciudad ?? "Clima", climaTemp ?? "...", climaCielo, 0);
+            if (Activo("CF_Clima") && !climaEnHora) add(2, codClima >= 0 ? IcClima(codClima) : IcSolNube, ciudad ?? "Clima", climaTemp ?? "...", climaCielo, 0);
             if (Activo("CF_Dolar")) add(2, IcDolar, "Dólar " + TiposDolar[Math.Max(0, Math.Min(2, AppBandeja.LeerInt("CF_DolarTipo", 0)))].ToLower(), dolar ?? "...", null, 0);
             if (Activo("CF_Accion")) add(2, IcAccion, Acciones[Math.Max(0, Math.Min(Acciones.Length - 1, AppBandeja.LeerInt("CF_AccionCual", 0)))], accionPrecio ?? "...", accionCambio, accionSube);
             if (Activo("CF_Btc")) add(2, IcBtc, "Bitcoin", btcPrecio ?? "...", btcCambio, btcSube);
@@ -5478,7 +5503,7 @@ static class Widgets
     }
     static string SubBateria(Dispositivo d)
     {
-        return d.Lleno ? "Carga completa" : d.Cargando ? "Cargando" : string.IsNullOrEmpty(d.Restante) ? "En uso" : d.Restante.Replace("Quedan ", "Quedan ");
+        return d.Lleno ? "Completa" : d.Cargando ? "Cargando" : string.IsNullOrEmpty(d.Restante) ? "En uso" : d.Restante.Replace("Quedan ", "");
     }
 
     // Texto que se achica solo si no entra
@@ -5504,6 +5529,28 @@ static class Widgets
     }
 
     static void Icono(Graphics g, string ic, float px, Color c, RectangleF r) { Iconos.Dibujar(g, ic, px, c, r); }
+
+    // Color de cada barrita según su lugar: rojo (izquierda) → amarillo → verde (derecha)
+    public static Color ColorBarrita(int i, int total)
+    {
+        double t = total <= 1 ? 1 : i / (double)(total - 1);
+        int rr, gg;
+        if (t < 0.5) { rr = 245; gg = (int)(70 + 140 * (t / 0.5)); } else { rr = (int)(245 - 190 * ((t - 0.5) / 0.5)); gg = 210; }
+        return Color.FromArgb(rr, gg, 70);
+    }
+
+    // 10 barritas: se prenden tantas como la batería (de a 10%)
+    public static void Barritas(Graphics g, RectangleF r, int porcentaje)
+    {
+        const int n = 10; float gap = 2, w = (r.Width - gap * (n - 1)) / n;
+        int llenas = (int)Math.Round(porcentaje / 10.0);
+        for (int i = 0; i < n; i++)
+        {
+            var rb = new RectangleF(r.X + i * (w + gap), r.Y, w, r.Height);
+            using (var p = Dibujo.Redondeado(rb, 1.5f))
+            using (var b = new SolidBrush(i < llenas ? ColorBarrita(i, n) : Color.FromArgb(45, 255, 255, 255))) g.FillPath(b, p);
+        }
+    }
 
     static void Fondo(Graphics g, RectangleF r, float radio, Color acento, bool cristal)
     {
@@ -5546,7 +5593,13 @@ static class Widgets
     {
         const int W = 240, gap = 6, alto = 76, altoBat = 66;
         int cw = (W - gap) / 2;
-        int filas = (fichas.Count + 1) / 2;
+        int filas = 0, c2 = 0;
+        foreach (var f in fichas)
+        {
+            if (f.IconoExtra != null) { if (c2 == 1) filas++; filas++; c2 = 0; }
+            else if (c2 == 1) { filas++; c2 = 0; } else c2 = 1;
+        }
+        if (c2 == 1) filas++;
         int nb = Math.Max(1, controles.Count);
         int H = nb * (altoBat + gap) + filas * (alto + gap) - gap + 2;
         Graphics g; var bmp = Lienzo(W + 2, H, esc, out g);
@@ -5564,19 +5617,39 @@ static class Widgets
                 using (var p = Dibujo.Redondeado(ri, 11)) using (var b = new SolidBrush(Color.FromArgb(50, c))) g.FillPath(b, p);
                 Icono(g, d.Cargando && !d.Lleno ? DatosCartel.IcRayo : DatosCartel.IcBateria(d.Porcentaje), d.Cargando && !d.Lleno ? 18 : 24, c, ri);
                 TextoAjustado(g, d.Nombre, 13, 10, FontStyle.Bold, Color.White, new RectangleF(r.X + 62, r.Y + 12, 100, 20), StringAlignment.Near);
-                TextoAjustado(g, SubBateria(d), 11, 9, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(r.X + 62, r.Y + 33, r.Right - 86 - (r.X + 62), 20), StringAlignment.Near);
+                TextoAjustado(g, SubBateria(d), 11, 9, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(r.X + 62, r.Y + 33, r.Right - 98 - (r.X + 62), 20), StringAlignment.Near);
                 TextoAjustado(g, d.Porcentaje + "%", 24, 16, FontStyle.Bold, Color.White, new RectangleF(r.Right - 80, r.Y + 8, 68, 34), StringAlignment.Far);
-                // barrita
-                var pista = new RectangleF(r.Right - 80, r.Y + 44, 68, 5);
-                using (var p = Dibujo.Redondeado(pista, 2.5f)) using (var b = new SolidBrush(Color.FromArgb(55, 255, 255, 255))) g.FillPath(b, p);
-                using (var p = Dibujo.Redondeado(new RectangleF(pista.X, pista.Y, Math.Max(5, pista.Width * d.Porcentaje / 100f), 5), 2.5f)) using (var b = new SolidBrush(c)) g.FillPath(b, p);
+                Barritas(g, new RectangleF(r.Right - 92, r.Y + 44, 80, 9), d.Porcentaje);
                 y += altoBat + gap;
             }
+            int col = 0;
             for (int i = 0; i < fichas.Count; i++)
             {
                 var f = fichas[i];
-                bool sola = i == fichas.Count - 1 && fichas.Count % 2 == 1;
-                float x = 1 + (i % 2) * (cw + gap);
+                if (f.IconoExtra != null)
+                {
+                    // Hora + clima: tarjeta ancha, hora a la izquierda y clima a la derecha
+                    if (col == 1) { y += alto + gap; col = 0; }
+                    var rw = new RectangleF(1, y, W, alto);
+                    Color az = Acentos[0];
+                    Fondo(g, rw, 14, az, false);
+                    var ri2 = new RectangleF(rw.X + 10, rw.Y + 10, 26, 26);
+                    using (var p = Dibujo.Redondeado(ri2, 8)) using (var b = new SolidBrush(Color.FromArgb(55, az))) g.FillPath(b, p);
+                    Icono(g, f.Icono, 12, az, ri2);
+                    TextoAjustado(g, "Hora", 11, 9, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(rw.X + 42, rw.Y + 13, 80, 20), StringAlignment.Near);
+                    TextoAjustado(g, f.Valor, 26, 16, FontStyle.Bold, Color.White, new RectangleF(rw.X + 10, rw.Y + 36, 110, 34), StringAlignment.Near);
+                    Color ac = Acentos[2];
+                    var rc = new RectangleF(rw.Right - 120, rw.Y + 14, 34, 34);
+                    using (var b = new SolidBrush(Color.FromArgb(50, ac))) g.FillEllipse(b, rc);
+                    Icono(g, f.IconoExtra, 18, Color.FromArgb(255, 200, 60), rc);
+                    TextoAjustado(g, f.ValorExtra ?? "...", 22, 14, FontStyle.Bold, Color.White, new RectangleF(rw.Right - 82, rw.Y + 12, 70, 34), StringAlignment.Far);
+                    string cielo = f.Sub != null && f.Sub.Contains(" · ") ? f.Sub.Substring(f.Sub.IndexOf(" · ") + 3) : f.Sub;   // sin repetir la temperatura
+                    TextoAjustado(g, cielo, 11, 8, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(rw.Right - 160, rw.Y + 50, 148, 16), StringAlignment.Far);
+                    y += alto + gap;
+                    continue;
+                }
+                bool sola = (i == fichas.Count - 1 && col == 0);
+                float x = 1 + col * (cw + gap);
                 var r = new RectangleF(x, y, sola ? W : cw, alto);
                 Color a = Acentos[f.Grupo];
                 Fondo(g, r, 14, a, false);
@@ -5592,7 +5665,7 @@ static class Widgets
                     if (sola) TextoAjustado(g, f.Sub, 12, 9, FontStyle.Bold, cs, new RectangleF(r.Right - 100, r.Y + 38, 90, 24), StringAlignment.Far);
                     else TextoAjustado(g, f.Sub, 10, 8, f.ColorSub != 0 ? FontStyle.Bold : FontStyle.Regular, cs, new RectangleF(r.X + 10, r.Y + 59, r.Width - 20, 14), StringAlignment.Near);
                 }
-                if (i % 2 == 1 || sola) y += alto + gap;
+                if (col == 1 || sola) { y += alto + gap; col = 0; } else col = 1;
             }
         }
         return bmp;
@@ -5619,8 +5692,9 @@ static class Widgets
                 using (var pen = new Pen(c, 2)) g.DrawEllipse(pen, ri);
                 Icono(g, d.Cargando && !d.Lleno ? DatosCartel.IcRayo : DatosCartel.IcBateria(d.Porcentaje), d.Cargando && !d.Lleno ? 16 : 22, c, ri);
                 TextoAjustado(g, d.Nombre, 13, 10, FontStyle.Bold, Color.White, new RectangleF(r.X + 58, r.Y + 9, 100, 20), StringAlignment.Near);
-                TextoAjustado(g, SubBateria(d), 11, 9, FontStyle.Regular, Color.FromArgb(200, 200, 210), new RectangleF(r.X + 58, r.Y + 29, 110, 20), StringAlignment.Near);
-                TextoAjustado(g, d.Porcentaje + "%", 22, 15, FontStyle.Bold, Color.White, new RectangleF(r.Right - 82, r.Y, 66, altoBat), StringAlignment.Far);
+                TextoAjustado(g, SubBateria(d), 11, 9, FontStyle.Regular, Color.FromArgb(200, 200, 210), new RectangleF(r.X + 58, r.Y + 29, r.Right - 92 - (r.X + 58), 20), StringAlignment.Near);
+                TextoAjustado(g, d.Porcentaje + "%", 22, 15, FontStyle.Bold, Color.White, new RectangleF(r.Right - 82, r.Y + 4, 66, 30), StringAlignment.Far);
+                Barritas(g, new RectangleF(r.Right - 86, r.Y + 36, 70, 7), d.Porcentaje);
                 y += altoBat + gap;
             }
             foreach (var f in fichas)
@@ -5655,7 +5729,10 @@ static class Widgets
         foreach (var d in controles) piezas.Add(Tuple.Create(d.Cargando && !d.Lleno ? DatosCartel.IcRayo : DatosCartel.IcBateria(d.Porcentaje), ColorBateria(d), d.Porcentaje + "%", (string)null, Color.Empty));
         if (controles.Count == 0) piezas.Add(Tuple.Create(DatosCartel.IcBateria(0), Color.Gray, "Sin control", (string)null, Color.Empty));
         foreach (var f in fichas)
+        {
             piezas.Add(Tuple.Create(f.Icono, Acentos[f.Grupo], f.Valor, f.ColorSub != 0 ? f.Sub : null, f.ColorSub == 1 ? Verde : Rojo));
+            if (f.IconoExtra != null) piezas.Add(Tuple.Create(f.IconoExtra, Acentos[2], f.ValorExtra ?? "...", (string)null, Color.Empty));   // el clima al lado de la hora
+        }
         var anchos = new List<float>();
         using (var tmp = new Bitmap(1, 1)) using (var gm = Graphics.FromImage(tmp))
         using (var fv = new Font("Segoe UI", 13, FontStyle.Bold, GraphicsUnit.Pixel))
@@ -6382,7 +6459,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.0.4";
+    public const string Version = "3.0.5";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6546,9 +6623,15 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "La batería sobre el juego muestra 10 barritas de rojo a verde.",
+            "La hora lleva el clima al lado, en la misma tarjeta (si el clima está prendido).",
+            "Panel rápido: △ muestra u oculta la batería y □ encuentra el control, al instante.",
+            "Panel rápido: mantener ↑ o ↓ recorre la lista más rápido."
+        },
         new[] {
             "Arreglado: Create + △ no mostraba la batería en el juego si los demás atajos estaban apagados.",
             "Ahora Create + △ y Create + Options funcionan siempre."
@@ -6737,6 +6820,8 @@ class PanelRapido : Form
             case "der": Cambiar(+1); break;
             case "x": Elegir(); break;
             case "o": Cerrar(); return;
+            case "triangulo": app.AlternarCartel(); Aviso(app.CartelVisible ? "Batería en el juego: visible" : "Batería en el juego: oculta"); break;
+            case "cuadrado": foreach (var d in Controles()) app.Buscar(d.Clave); Aviso("El control vibra y parpadea"); break;
         }
         Invalidate();
     }
@@ -6875,9 +6960,9 @@ class PanelRapido : Form
                 new[] { "Perfil", perfiles.Count == 0 ? "Sin perfiles" : act >= 0 && act < perfiles.Count ? perfiles[act].Nombre : "Ninguno", "<>" },
                 new[] { "Luz del control", NombresLuces[iLuz], "<>" },
                 new[] { "Modo ahorro", primero != null && AppBandeja.LeerAhorro(primero.Clave) ? "Activado" : "Desactivado", "" },
-                new[] { "Batería encima del juego", "Mostrar / ocultar", "" },
+                new[] { "Batería encima del juego", (app.CartelVisible ? "Visible" : "Oculta") + "  ·  △", "" },
                 new[] { "Volumen de la PC", vol < 0 ? "–" : vol + "%", "<>" },
-                new[] { "Encontrar el control", "Vibra y parpadea", "" },
+                new[] { "Encontrar el control", "Vibra y parpadea  ·  □", "" },
                 new[] { "Al terminar de cargar", OpcionesCargar[Math.Max(0, Math.Min(2, AppBandeja.LeerInt("AlCargar", 0)))], "<>" },
                 new[] { "Apagar el control", "Solo Bluetooth", "" },
                 new[] { "Abrir el programa", "", "" },
@@ -6909,7 +6994,7 @@ class PanelRapido : Form
             }
 
             // Pie: ayuda o mensaje
-            string pie = DateTime.Now < mensajeHasta ? mensaje : "↑↓ moverse   ←→ cambiar   ✕ elegir   ○ cerrar";
+            string pie = DateTime.Now < mensajeHasta ? mensaje : "↑↓ moverse  ✕ elegir  △ batería  □ encontrar  ○ cerrar";
             T(g, pie, fS, DateTime.Now < mensajeHasta ? Color.FromArgb(255, 200, 90) : gris, new Rectangle(12, y + 6, 416, 26), true);
         }
     }
