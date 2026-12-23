@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.0.3.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.4.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -312,7 +312,7 @@ class AppBandeja : ApplicationContext
         if ((nuevos & 0x08) != 0) Tecla(0xB1);                       // canción anterior
         if ((nuevos & 0x10) != 0) Tecla(0xB0);                       // canción siguiente
         if ((nuevos & 0x80) != 0) Tecla(0xB3);                       // pausa / reproducir
-        if ((nuevos & 0x40) != 0) AlternarCartel();                  // batería encima del juego
+        if ((nuevos & 0x40) != 0 && !LeerIntRapidoPred("PanelRapido", true)) AlternarCartel();   // (si el panel está activo, ya lo atiende él)
         if ((nuevos & 0x100) != 0) SiguientePerfil();                // siguiente perfil
         if ((nuevos & 0x20) != 0)                                    // captura de pantalla (Windows + Impr Pant)
         {
@@ -651,13 +651,15 @@ class AppBandeja : ApplicationContext
         int m = ((hat == 7 || hat == 0 || hat == 1) ? 1 : 0) | ((hat == 3 || hat == 4 || hat == 5) ? 2 : 0)
               | ((hat == 5 || hat == 6 || hat == 7) ? 4 : 0) | ((hat == 1 || hat == 2 || hat == 3) ? 8 : 0)
               | ((l.B0 & 0x20) != 0 ? 16 : 0) | ((l.B0 & 0x40) != 0 ? 32 : 0)
-              | ((l.B1 & 0x20) != 0 ? 64 : 0) | ((l.B1 & 0x10) != 0 ? 128 : 0);   // 128 = Create
+              | ((l.B1 & 0x20) != 0 ? 64 : 0) | ((l.B1 & 0x10) != 0 ? 128 : 0)    // 128 = Create
+              | ((l.B0 & 0x80) != 0 ? 256 : 0);                                      // 256 = △
         // La palanca izquierda también sirve para moverse
         if (l.LY < 50) m |= 1; if (l.LY > 205) m |= 2; if (l.LX < 50) m |= 4; if (l.LX > 205) m |= 8;
         int antes; panelAnterior.TryGetValue(clave, out antes); panelAnterior[clave] = m;
         int nuevos = m & ~antes;
         if ((nuevos & 32) != 0 && cuenta != null && !cuenta.IsDisposed && cuenta.Visible) { cuenta.Cancelar(); return; }   // ○ cancela el apagado
         if ((m & 128) != 0 && (nuevos & 64) != 0) { AlternarPanel(); return; }   // Create + Options
+        if ((m & 128) != 0 && (nuevos & 256) != 0) { AlternarCartel(); return; } // Create + △: funciona siempre, como el panel
         if (panel == null || panel.IsDisposed || !panel.Visible || (m & 128) != 0) return;
         if ((nuevos & 1) != 0) panel.Boton("arriba");
         if ((nuevos & 2) != 0) panel.Boton("abajo");
@@ -2087,8 +2089,8 @@ class Interfaz
         new[] { "Animación de carga", "3", "energia aura liquido combo" },
         new[] { "Modo noche: luz del control tenue", "3", "noche horario brillo luz" },
         new[] { "Colores del ícono", "3", "icono barra amarillo rojo verde porcentaje" },
-        new[] { "Panel rápido con Create + Options", "4", "panel menu control atajos ps" },
-        new[] { "Activar los demás atajos", "4", "volumen musica captura cancion atajos" },
+        new[] { "Create + Options (panel rápido) y Create + △ (batería)", "4", "panel menu control atajos ps triangulo" },
+        new[] { "Activar los demás (volumen, música, captura y perfil)", "4", "volumen musica captura cancion atajos" },
         new[] { "Perfiles", "4", "perfil competitivo combinaciones" },
         new[] { "Copia de seguridad", "5", "backup guardar restaurar datos" },
         new[] { "Actualizaciones", "5", "version nueva actualizar" },
@@ -2819,8 +2821,8 @@ class Interfaz
             Panel(g, rt);
             Texto(g, "Atajos con el control", FNombre, CTexto, new Rectangle(rt.X + 20, rt.Y + 14, 300, 22), false);
             Texto(g, "Mantené apretado Create (a la izquierda del panel táctil) y tocá otro botón.", FSub, CGris, new Rectangle(rt.X + 20, rt.Y + 36, rt.Width - 40, 20), false);
-            LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 64, rt.Width - 40, 36), "Panel rápido con Create + Options", "PanelRapido", 1);
-            LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 100, rt.Width - 40, 36), "Activar los demás atajos", "AtajosControl", 0);
+            LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 64, rt.Width - 40, 36), "Create + Options (panel rápido) y Create + △ (batería)", "PanelRapido", 1);
+            LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 100, rt.Width - 40, 36), "Activar los demás (volumen, música, captura y perfil)", "AtajosControl", 0);
             if (PerfilEditando < 0)
             {
                 // Lista de atajos en dos columnas, para que entre todo
@@ -6380,7 +6382,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.0.3";
+    public const string Version = "3.0.4";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6544,9 +6546,13 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Arreglado: Create + △ no mostraba la batería en el juego si los demás atajos estaban apagados.",
+            "Ahora Create + △ y Create + Options funcionan siempre."
+        },
         new[] {
             "Los atajos del control ahora usan el botón Create en vez de PS.",
             "Así no se cruzan con Steam, que con PS puede apagar el control.",
