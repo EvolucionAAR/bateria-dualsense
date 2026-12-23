@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.0.7.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.8.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -431,6 +431,9 @@ class AppBandeja : ApplicationContext
     public void ReaplicarTodas() { foreach (var kv in new List<string>(seguimiento.Keys)) ReaplicarLuz(kv); }
 
     // Opciones del menú de cada tarjeta
+    // Qué hacer al terminar de cargar (una sola vez). El orden es el que se guarda.
+    public static readonly string[] OpcionesAlCargar = { "No hacer nada", "Suspender la PC", "Apagar la PC", "Apagar el control" };
+
     public void Operar(Dispositivo d, int op)
     {
         if (op == 0) { Buscar(d.Clave); return; }
@@ -560,8 +563,8 @@ class AppBandeja : ApplicationContext
             if (l.Count == 0) itemPerfiles.DropDownItems.Add(new ToolStripMenuItem("Creá perfiles en Configuración → Perfiles") { Enabled = false });
             itemCargar.DropDownItems.Clear();
             int ac = LeerInt("AlCargar", 0);
-            string[] ops = { "No hacer nada", "Suspender la PC", "Apagar la PC" };
-            for (int i = 0; i < 3; i++) { int ii = i; itemCargar.DropDownItems.Add(new ToolStripMenuItem(ops[i], null, (s2, e2) => GuardarInt("AlCargar", ii)) { Checked = ac == i }); }
+            string[] ops = OpcionesAlCargar;
+            for (int i = 0; i < ops.Length; i++) { int ii = i; itemCargar.DropDownItems.Add(new ToolStripMenuItem(ops[i], null, (s2, e2) => GuardarInt("AlCargar", ii)) { Checked = ac == i }); }
             itemActualizar.Visible = Actualizador.Nueva != null;
             itemActualizar.Text = "Actualizar a la versión " + Actualizador.Nueva;
           }
@@ -970,7 +973,19 @@ class AppBandeja : ApplicationContext
         {
             s.AvisoCompleto = true;
             int alCargar = LeerInt("AlCargar", 0);
-            if (alCargar > 0)
+            if (alCargar == 3)
+            {
+                // Apagar el control: solo se puede por Bluetooth (por cable, el cable lo mantiene prendido)
+                GuardarInt("AlCargar", 0);
+                if (EsBluetooth(e.Clave))
+                {
+                    string clave = e.Clave, nombre = e.Nombre;
+                    Task.Factory.StartNew(() => { System.Threading.Thread.Sleep(3000); ApagarControl(clave); });
+                    try { AvisoFlotante.Mostrar("Carga completa: " + nombre, "Se apaga el control, como pediste.", 2); } catch { }
+                }
+                else try { AvisoFlotante.Mostrar("Carga completa: " + e.Nombre, "No se pudo apagar: por cable se mantiene prendido. Desenchufalo.", 3); } catch { }
+            }
+            else if (alCargar > 0)
             {
                 GuardarInt("AlCargar", 0);   // es de una sola vez
                 try { cuenta = new CuentaRegresiva(alCargar == 2); cuenta.Iniciar(); } catch { }
@@ -2082,6 +2097,7 @@ class Interfaz
     public Action<Dispositivo, int> AlOpcion;        // 0 buscar, 1 apagar, 2 detalles, 3 desconectar, 4 quitar
     public string MenuDe;                            // tarjeta con el menú de opciones abierto
     public bool MenuConfirmar;                       // el menú muestra "¿Quitar...?"
+    public bool MenuCargar;                          // el menú muestra las opciones de "Al terminar de cargar"
     static string ClaveMenu(Dispositivo d) { return d.Clave ?? d.Direccion ?? d.Nombre; }
     public int PestanaConfig;                     // 0 General, 1 Avisos, 2 Apariencia, 3 Atajos, 4 Perfiles, 5 Datos
     public int PerfilEditando = -1;
@@ -2378,12 +2394,15 @@ class Interfaz
             items.Add(new KeyValuePair<string, int>("Encontrar el control", 0));
             items.Add(new KeyValuePair<string, int>(bt ? "Apagar el control" : "Apagar (solo por Bluetooth)", bt ? 1 : 101));
             items.Add(new KeyValuePair<string, int>("Ver detalles", 2));
+            items.Add(new KeyValuePair<string, int>("", -1));
+            items.Add(new KeyValuePair<string, int>("Al terminar de cargar", 6));
         }
         else items.Add(new KeyValuePair<string, int>("Desconectar", tieneDir ? 3 : 103));
         if (tieneDir) { items.Add(new KeyValuePair<string, int>("", -1)); items.Add(new KeyValuePair<string, int>("Quitar de Bluetooth", 4)); }
 
-        const int anchoM = 250, altoItem = 36;
-        int alto = MenuConfirmar ? 132 : 12 + items.Sum(it => it.Value == -1 ? 9 : altoItem);
+        const int anchoM = 300, altoItem = 36;
+        string[] opsCargar = AppBandeja.OpcionesAlCargar;
+        int alto = MenuConfirmar ? 132 : MenuCargar ? 12 + 30 + opsCargar.Length * altoItem + 9 + altoItem : 12 + items.Sum(it => it.Value == -1 ? 9 : altoItem);
         int x = boton.Right - anchoM, y = boton.Bottom + 6;
         if (y + alto > H - 8) y = Math.Max(8, boton.Y - 6 - alto);
         var rm = new Rectangle(x, y, anchoM, alto);
@@ -2398,7 +2417,39 @@ class Interfaz
         }
 
         var nuevas = new List<KeyValuePair<Rectangle, Action>>();
-        if (MenuConfirmar)
+        if (MenuCargar)
+        {
+            // Submenú: qué hacer cuando termine de cargar (una sola vez)
+            Texto(g, "Al terminar de cargar", FBoton, CTexto, new Rectangle(rm.X + 16, rm.Y + 8, rm.Width - 32, 28), false);
+            int actual = Math.Max(0, Math.Min(opsCargar.Length - 1, AppBandeja.LeerInt("AlCargar", 0)));
+            bool porBt = EsBluetooth != null && EsBluetooth(d.Clave);
+            int yy = rm.Y + 38;
+            string[] glifos = { "\uF00D", "\uF186", "\uF011", "\uF011" };
+            for (int i = 0; i < opsCargar.Length; i++)
+            {
+                var ri = new Rectangle(rm.X + 6, yy, rm.Width - 12, altoItem);
+                bool activo = i != 3 || porBt, hov = activo && ri.Contains(Mouse), elegido = i == actual;
+                if (hov) using (var path = Dibujo.Redondeado(ri, 6)) using (var b = new SolidBrush(CHover)) g.FillPath(b, path);
+                Color c = !activo ? CGris : CTexto;
+                Iconos.Dibujar(g, glifos[i], 13, i == 3 ? (activo ? CAzul : CGris) : c, new RectangleF(ri.X + 10, ri.Y, 20, ri.Height));
+                Texto(g, i == 3 && !activo ? "Apagar control (Bluetooth)" : opsCargar[i], FMenu, c, new Rectangle(ri.X + 40, ri.Y, ri.Width - 70, ri.Height), false);
+                if (elegido) Iconos.Dibujar(g, "\uF00C", 12, CVerde, new RectangleF(ri.Right - 28, ri.Y, 20, ri.Height));
+                if (activo)
+                {
+                    int op = i;
+                    nuevas.Add(new KeyValuePair<Rectangle, Action>(ri, () => { AppBandeja.GuardarInt("AlCargar", op); MenuCargar = false; MenuDe = null; if (AlCambiar != null) AlCambiar(); }));
+                }
+                yy += altoItem;
+            }
+            using (var p = new Pen(CBorde)) g.DrawLine(p, rm.X + 12, yy + 4, rm.Right - 12, yy + 4);
+            yy += 9;
+            var rv = new Rectangle(rm.X + 6, yy, rm.Width - 12, altoItem);
+            if (rv.Contains(Mouse)) using (var path = Dibujo.Redondeado(rv, 6)) using (var b = new SolidBrush(CHover)) g.FillPath(b, path);
+            Iconos.Dibujar(g, "\uF060", 13, CGris, new RectangleF(rv.X + 10, rv.Y, 20, rv.Height));
+            Texto(g, "Volver", FMenu, CGris, new Rectangle(rv.X + 40, rv.Y, rv.Width - 46, rv.Height), false);
+            nuevas.Add(new KeyValuePair<Rectangle, Action>(rv, () => { MenuCargar = false; if (AlCambiar != null) AlCambiar(); }));
+        }
+        else if (MenuConfirmar)
         {
             Texto(g, "¿Quitar " + d.Nombre + "?", FNombre, CTexto, new Rectangle(rm.X + 16, rm.Y + 12, rm.Width - 32, 22), false);
             using (var b = new SolidBrush(CGris))
@@ -2428,16 +2479,24 @@ class Interfaz
                 var ri = new Rectangle(rm.X + 6, yy, rm.Width - 12, altoItem);
                 bool activo = it.Value < 100, hov = activo && ri.Contains(Mouse);
                 if (hov) using (var path = Dibujo.Redondeado(ri, 6)) using (var b = new SolidBrush(CHover)) g.FillPath(b, path);
-                string glifo = it.Value == 0 ? "\uF601" : it.Value == 1 || it.Value == 101 ? "\uF011" : it.Value == 2 ? "\uF05A" : it.Value == 4 ? "\uF1F8" : it.Value == 5 ? "\uF00D" : "\uF127";
+                if (it.Value == 6)
+                {
+                    int ac = Math.Max(0, Math.Min(3, AppBandeja.LeerInt("AlCargar", 0)));
+                    string[] corto = { "Nada", "Suspender", "Apagar PC", "Apagar" };
+                    string v = corto[ac] + "  ›"; int wv = (int)Math.Ceiling(g.MeasureString(v, FSub).Width) + 4;   // a la derecha
+                    Texto(g, v, FSub, ac == 0 ? CGris : CAzul, new Rectangle(ri.Right - 8 - wv, ri.Y, wv, ri.Height), false);
+                }
+                string glifo = it.Value == 6 ? "\uF0E7" : it.Value == 0 ? "\uF601" : it.Value == 1 || it.Value == 101 ? "\uF011" : it.Value == 2 ? "\uF05A" : it.Value == 4 ? "\uF1F8" : it.Value == 5 ? "\uF00D" : "\uF127";
                 Color c = !activo ? CGris : it.Value == 4 ? CRojo : CTexto;
                 Iconos.Dibujar(g, glifo, 14, c, new RectangleF(ri.X + 10, ri.Y, 20, ri.Height));
-                Texto(g, it.Key, FMenu, c, new Rectangle(ri.X + 40, ri.Y, ri.Width - 46, ri.Height), false);
+                Texto(g, it.Key, FMenu, c, new Rectangle(ri.X + 40, ri.Y, ri.Width - 46 - (it.Value == 6 ? 90 : 0), ri.Height), false);
                 if (activo)
                 {
                     int op = it.Value; var dd = d;
                     nuevas.Add(new KeyValuePair<Rectangle, Action>(ri, () =>
                     {
                         if (op == 4) { MenuConfirmar = true; if (AlCambiar != null) AlCambiar(); return; }
+                        if (op == 6) { MenuCargar = true; if (AlCambiar != null) AlCambiar(); return; }
                         MenuDe = null;
                         if (AlOpcion != null) AlOpcion(dd, op);
                         if (AlCambiar != null) AlCambiar();
@@ -2448,7 +2507,7 @@ class Interfaz
         }
         // Con el menú abierto: sus opciones primero; un clic en cualquier otro lado solo lo cierra
         nuevas.Add(new KeyValuePair<Rectangle, Action>(rm, null));
-        nuevas.Add(new KeyValuePair<Rectangle, Action>(new Rectangle(0, 0, 10000, 10000), () => { MenuDe = null; MenuConfirmar = false; if (AlCambiar != null) AlCambiar(); }));
+        nuevas.Add(new KeyValuePair<Rectangle, Action>(new Rectangle(0, 0, 10000, 10000), () => { MenuDe = null; MenuConfirmar = false; MenuCargar = false; if (AlCambiar != null) AlCambiar(); }));
         Zonas.InsertRange(0, nuevas);
     }
 
@@ -2562,7 +2621,7 @@ class Interfaz
         Zonas.Insert(0, new KeyValuePair<Rectangle, Action>(bo, () =>
         {
             string k = ClaveMenu(dmn);
-            MenuDe = MenuDe == k ? null : k; MenuConfirmar = false;
+            MenuDe = MenuDe == k ? null : k; MenuConfirmar = false; MenuCargar = false;
             if (AlCambiar != null) AlCambiar();
         }));
 
@@ -2784,8 +2843,8 @@ class Interfaz
             Panel(g, rcg);
             Texto(g, "Al terminar de cargar (solo la próxima vez)", FNombre, CTexto, new Rectangle(rcg.X + 20, rcg.Y + 12, 400, 22), false);
             MarcarSi(g, Rectangle.Inflate(rcg, -6, -2), "Al terminar de cargar (solo la próxima vez)");
-            FilaChips(g, new Rectangle(rcg.X + 20, rcg.Y + 44, rcg.Width - 40, 32), "La PC va a…", new[] { "No hacer nada", "Suspenderse", "Apagarse" },
-                Math.Max(0, Math.Min(2, AppBandeja.LeerInt("AlCargar", 0))), op => { AppBandeja.GuardarInt("AlCargar", op); if (AlCambiar != null) AlCambiar(); });
+            FilaChips(g, new Rectangle(rcg.X + 20, rcg.Y + 44, rcg.Width - 40, 32), "", new[] { "No hacer nada", "Suspender la PC", "Apagar la PC", "Apagar el control" },
+                Math.Max(0, Math.Min(3, AppBandeja.LeerInt("AlCargar", 0))), op => { AppBandeja.GuardarInt("AlCargar", op); if (AlCambiar != null) AlCambiar(); });
         }
         else if (PestanaConfig == 1)
         {
@@ -3613,7 +3672,7 @@ class Interfaz
     void FilaChips(Graphics g, Rectangle r, string etiqueta, string[] opciones, int elegido, Action<int> accion)
     {
         MarcarSi(g, r, etiqueta);
-        int anchoEtiqueta = etiqueta.Length > 20 ? 170 : 150, gap = 8;
+        int anchoEtiqueta = etiqueta.Length == 0 ? 0 : etiqueta.Length > 20 ? 170 : 150, gap = 8;   // sin etiqueta: las opciones usan todo el ancho
         Texto(g, etiqueta, FMenu, CTexto, new Rectangle(r.X, r.Y, anchoEtiqueta, r.Height), false);
         int x = r.X + anchoEtiqueta, w = (r.Right - x - gap * (opciones.Length - 1)) / opciones.Length;
         for (int i = 0; i < opciones.Length; i++)
@@ -6459,7 +6518,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.0.7";
+    public const string Version = "3.0.8";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6623,9 +6682,14 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Menú de la tarjeta del control: nueva opción Al terminar de cargar.",
+            "Nueva acción: apagar el control cuando se llena (por Bluetooth).",
+            "También está en el panel rápido, en el menú del ícono y en Configuración."
+        },
         new[] {
             "Panel rápido: con los widgets visibles, debajo aparecen sus opciones.",
             "Se prenden y apagan ahí mismo: hora, clima, recursos de la PC, dólar y tiempo de juego.",
@@ -6787,7 +6851,7 @@ class PanelRapido : Form
     }
     int Actual() { var l = Filas(); sel = Math.Max(0, Math.Min(sel, l.Count - 1)); return l[sel]; }
     void ElegirCodigo(int codigo) { int i = Filas().IndexOf(codigo); if (i >= 0) sel = i; }
-    static readonly string[] OpcionesCargar = { "Nada", "Suspender PC", "Apagar PC" };
+    static readonly string[] OpcionesCargar = { "Nada", "Suspender PC", "Apagar PC", "Apagar control" };
     static readonly int[] Luces = { -1, -2, 0xFF0000, 0xFF6A00, 0xFFD000, 0x00FF40, 0x00D0FF, 0x0040FF, 0x8A00FF, 0xFF00A0 };
     static readonly string[] NombresLuces = { "Original", "Según batería", "Rojo", "Naranja", "Amarillo", "Verde", "Celeste", "Azul", "Violeta", "Rosa" };
 
@@ -6948,7 +7012,7 @@ class PanelRapido : Form
                 break;
             }
             case Op.AlCargar:
-                AppBandeja.GuardarInt("AlCargar", ((AppBandeja.LeerInt("AlCargar", 0) + dir) % 3 + 3) % 3);
+                AppBandeja.GuardarInt("AlCargar", ((AppBandeja.LeerInt("AlCargar", 0) + dir) % 4 + 4) % 4);
                 break;
             default: Elegir(); break;
         }
@@ -7040,7 +7104,7 @@ class PanelRapido : Form
                 new[] { "Widgets sobre el juego", (app.CartelVisible ? "Visibles" : "Ocultos") + "  ·  △", "" },
                 new[] { "Volumen de la PC", vol < 0 ? "–" : vol + "%", "<>" },
                 new[] { "Encontrar el control", "Vibra y parpadea  ·  □", "" },
-                new[] { "Al terminar de cargar", OpcionesCargar[Math.Max(0, Math.Min(2, AppBandeja.LeerInt("AlCargar", 0)))], "<>" },
+                new[] { "Al terminar de cargar", OpcionesCargar[Math.Max(0, Math.Min(3, AppBandeja.LeerInt("AlCargar", 0)))], "<>" },
                 new[] { "Apagar el control", "Solo Bluetooth", "" },
                 new[] { "Abrir el programa", "", "" },
                 new[] { "Cerrar el panel", "○", "" },
