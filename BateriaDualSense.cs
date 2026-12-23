@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.0.2.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.3.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -285,7 +285,7 @@ class AppBandeja : ApplicationContext
     }
     public void ReaplicarGatillos() { gatillosAplicados = -1; AplicarGatillosJuego(); }
 
-    // ---- Atajos con el control (PS + botón) ----
+    // ---- Atajos con el control (Create + botón) ----
     [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
     static void Tecla(byte vk) { keybd_event(vk, 0, 0, UIntPtr.Zero); keybd_event(vk, 0, 2, UIntPtr.Zero); }
     readonly Dictionary<string, int> botonesAnteriores = new Dictionary<string, int>();
@@ -293,7 +293,7 @@ class AppBandeja : ApplicationContext
     void RevisarAtajos(string clave, DualSense.EnVivo l)
     {
         int hat = l.B0 & 0x0F;
-        int ahora = (l.B2 & 0x01)                                   // PS
+        int ahora = ((l.B1 & 0x10) != 0 ? 0x01 : 0)                // Create (antes era PS, que Steam usa para apagar el control)
             | ((hat == 7 || hat == 0 || hat == 1) ? 0x02 : 0)        // ↑
             | ((hat == 3 || hat == 4 || hat == 5) ? 0x04 : 0)        // ↓
             | ((hat == 5 || hat == 6 || hat == 7) ? 0x08 : 0)        // ←
@@ -305,7 +305,7 @@ class AppBandeja : ApplicationContext
         int antes;
         botonesAnteriores.TryGetValue(clave, out antes);
         botonesAnteriores[clave] = ahora;
-        if ((ahora & 0x01) == 0) return;                            // sin PS apretado, nada
+        if ((ahora & 0x01) == 0) return;                            // sin Create apretado, nada
         int nuevos = ahora & ~antes;
         if ((nuevos & 0x02) != 0) Tecla(0xAF);                       // subir volumen
         if ((nuevos & 0x04) != 0) Tecla(0xAE);                       // bajar volumen
@@ -543,7 +543,7 @@ class AppBandeja : ApplicationContext
         menu.Items.Add(itemAbrir);
         menu.Items.Add(new ToolStripMenuItem("Actualizar ahora", null, (s, e) => Actualizar()));
         menu.Items.Add(new ToolStripMenuItem("Batería sobre el juego (Ctrl+Alt+B)", null, (s, e) => AlternarCartel()));
-        menu.Items.Add(new ToolStripMenuItem("Panel rápido (PS + Options)", null, (s, e) => AlternarPanel()));
+        menu.Items.Add(new ToolStripMenuItem("Panel rápido (Create + Options)", null, (s, e) => AlternarPanel()));
         var itemCargar = new ToolStripMenuItem("Al terminar de cargar");
         menu.Items.Add(itemCargar);
         var itemActualizar = new ToolStripMenuItem("Actualizar", null, (s, e) => InstalarActualizacion()) { Visible = false };
@@ -631,7 +631,7 @@ class AppBandeja : ApplicationContext
     public void AbrirVentanaPublica() { AbrirVentana(); }
     public void AbrirNovedades() { AbrirVentana(); if (ventana != null) ventana.MostrarNovedades(); }
 
-    // ---- Panel rápido (PS + Options) ----
+    // ---- Panel rápido (Create + Options) ----
     PanelRapido panel;
     CuentaRegresiva cuenta;
     readonly Dictionary<string, int> panelAnterior = new Dictionary<string, int>();
@@ -651,13 +651,13 @@ class AppBandeja : ApplicationContext
         int m = ((hat == 7 || hat == 0 || hat == 1) ? 1 : 0) | ((hat == 3 || hat == 4 || hat == 5) ? 2 : 0)
               | ((hat == 5 || hat == 6 || hat == 7) ? 4 : 0) | ((hat == 1 || hat == 2 || hat == 3) ? 8 : 0)
               | ((l.B0 & 0x20) != 0 ? 16 : 0) | ((l.B0 & 0x40) != 0 ? 32 : 0)
-              | ((l.B1 & 0x20) != 0 ? 64 : 0) | ((l.B2 & 0x01) != 0 ? 128 : 0);
+              | ((l.B1 & 0x20) != 0 ? 64 : 0) | ((l.B1 & 0x10) != 0 ? 128 : 0);   // 128 = Create
         // La palanca izquierda también sirve para moverse
         if (l.LY < 50) m |= 1; if (l.LY > 205) m |= 2; if (l.LX < 50) m |= 4; if (l.LX > 205) m |= 8;
         int antes; panelAnterior.TryGetValue(clave, out antes); panelAnterior[clave] = m;
         int nuevos = m & ~antes;
         if ((nuevos & 32) != 0 && cuenta != null && !cuenta.IsDisposed && cuenta.Visible) { cuenta.Cancelar(); return; }   // ○ cancela el apagado
-        if ((m & 128) != 0 && (nuevos & 64) != 0) { AlternarPanel(); return; }   // PS + Options
+        if ((m & 128) != 0 && (nuevos & 64) != 0) { AlternarPanel(); return; }   // Create + Options
         if (panel == null || panel.IsDisposed || !panel.Visible || (m & 128) != 0) return;
         if ((nuevos & 1) != 0) panel.Boton("arriba");
         if ((nuevos & 2) != 0) panel.Boton("abajo");
@@ -2087,7 +2087,7 @@ class Interfaz
         new[] { "Animación de carga", "3", "energia aura liquido combo" },
         new[] { "Modo noche: luz del control tenue", "3", "noche horario brillo luz" },
         new[] { "Colores del ícono", "3", "icono barra amarillo rojo verde porcentaje" },
-        new[] { "Panel rápido con PS + Options", "4", "panel menu control atajos" },
+        new[] { "Panel rápido con Create + Options", "4", "panel menu control atajos ps" },
         new[] { "Activar los demás atajos", "4", "volumen musica captura cancion atajos" },
         new[] { "Perfiles", "4", "perfil competitivo combinaciones" },
         new[] { "Copia de seguridad", "5", "backup guardar restaurar datos" },
@@ -2818,8 +2818,8 @@ class Interfaz
             var rt = new Rectangle(x0, y, ancho, altoAt);
             Panel(g, rt);
             Texto(g, "Atajos con el control", FNombre, CTexto, new Rectangle(rt.X + 20, rt.Y + 14, 300, 22), false);
-            Texto(g, "Mantené apretado PS y tocá otro botón. No gastan batería del control.", FSub, CGris, new Rectangle(rt.X + 20, rt.Y + 36, rt.Width - 40, 20), false);
-            LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 64, rt.Width - 40, 36), "Panel rápido con PS + Options", "PanelRapido", 1);
+            Texto(g, "Mantené apretado Create (a la izquierda del panel táctil) y tocá otro botón.", FSub, CGris, new Rectangle(rt.X + 20, rt.Y + 36, rt.Width - 40, 20), false);
+            LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 64, rt.Width - 40, 36), "Panel rápido con Create + Options", "PanelRapido", 1);
             LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 100, rt.Width - 40, 36), "Activar los demás atajos", "AtajosControl", 0);
             if (PerfilEditando < 0)
             {
@@ -2828,18 +2828,18 @@ class Interfaz
                     new[] { "Options", "Panel rápido" }, new[] { "△", "Batería en el juego" },
                     new[] { "↑", "Subir volumen" }, new[] { "↓", "Bajar volumen" },
                     new[] { "← / →", "Canción ant. / sig." }, new[] { "○", "Pausa / play" },
-                    new[] { "□", "Captura de pantalla" }, new[] { "R1", "Siguiente perfil" } };
+                    new[] { "□", "Sacar captura" }, new[] { "R1", "Siguiente perfil" } };
                 int colW = (rt.Width - 40 - 16) / 2;
                 for (int i = 0; i < atajos.Length; i++)
                 {
                     int cx = rt.X + 20 + (i % 2) * (colW + 16), ay = rt.Y + 144 + (i / 2) * 34;
-                    var tecla = new Rectangle(cx, ay + 3, 96, 26);
+                    var tecla = new Rectangle(cx, ay + 3, 118, 26);
                     using (var path = Dibujo.Redondeado(tecla, Redondez(tecla)))
                     {
                         using (var b = new SolidBrush(CCaja)) g.FillPath(b, path);
                         using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
                     }
-                    Texto(g, "PS + " + atajos[i][0], FSub, CTexto, tecla, true);
+                    Texto(g, "Create + " + atajos[i][0], FSub, CTexto, tecla, true);
                     Texto(g, atajos[i][1], FMenu, CTexto, new Rectangle(tecla.Right + 10, ay, colW - tecla.Width - 10, 32), false);
                 }
             }
@@ -2884,7 +2884,7 @@ class Interfaz
         Panel(g, r);
         Texto(g, "Batería sobre el juego", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 300, 22), false);
         MarcarSi(g, Rectangle.Inflate(r, -6, -2), "Batería sobre el juego");
-        Texto(g, "Se muestra con Ctrl+Alt+B o PS + △.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 38, r.Width - 290, 20), false);
+        Texto(g, "Se muestra con Ctrl+Alt+B o Create + △.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 38, r.Width - 290, 20), false);
         bool vis = CartelVisible != null && CartelVisible();
         Boton(g, new Rectangle(r.Right - 20 - 130, r.Y + 21, 130, 34), "Elegir datos", "\uF009", false, true, () => { Categoria = Cat.Cartel; if (AlCambiar != null) AlCambiar(); });
         Boton(g, new Rectangle(r.Right - 20 - 130 - 8 - 110, r.Y + 21, 110, 34), vis ? "Ocultar" : "Mostrar", false, true, AlAlternarCartel);
@@ -6380,7 +6380,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.0.2";
+    public const string Version = "3.0.3";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6544,9 +6544,14 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Los atajos del control ahora usan el botón Create en vez de PS.",
+            "Así no se cruzan con Steam, que con PS puede apagar el control.",
+            "Ejemplos: Create + △ muestra la batería en el juego; Create + Options, el panel."
+        },
         new[] {
             "Arreglado: el aviso de carga lenta aparecía aunque el control cargara bien.",
             "Ahora solo avisa si empezó con poca batería, pasó 1 hora y subió mucho menos de lo normal.",
@@ -6834,7 +6839,7 @@ class PanelRapido : Form
         {
             using (var p = new Pen(Color.FromArgb(70, 100, 170), 2)) using (var borde = Dibujo.Redondeado(new RectangleF(1, 1, 438, AltoTotal() - 2), 16)) g.DrawPath(p, borde);
             T(g, "Panel rápido", fT, texto, new Rectangle(22, 16, 300, 28), false);
-            T(g, "PS + Options", fS, gris, new Rectangle(240, 18, 178, 24), true, true);
+            T(g, "Create + Options", fS, gris, new Rectangle(240, 18, 178, 24), true, true);
 
             // Batería de cada control
             int y = 58;
