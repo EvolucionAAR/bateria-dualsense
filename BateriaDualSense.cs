@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.0.5.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.6.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -542,7 +542,7 @@ class AppBandeja : ApplicationContext
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(itemAbrir);
         menu.Items.Add(new ToolStripMenuItem("Actualizar ahora", null, (s, e) => Actualizar()));
-        menu.Items.Add(new ToolStripMenuItem("Batería sobre el juego (Ctrl+Alt+B)", null, (s, e) => AlternarCartel()));
+        menu.Items.Add(new ToolStripMenuItem("Widgets sobre el juego (Ctrl+Alt+B)", null, (s, e) => AlternarCartel()));
         menu.Items.Add(new ToolStripMenuItem("Panel rápido (Create + Options)", null, (s, e) => AlternarPanel()));
         var itemCargar = new ToolStripMenuItem("Al terminar de cargar");
         menu.Items.Add(itemCargar);
@@ -2107,14 +2107,14 @@ class Interfaz
         new[] { "Carga lenta (cable o cargador con problemas)", "1", "cable cargador lento" },
         new[] { "Pausa para descansar", "1", "descanso horas jugando tiempo" },
         new[] { "Sonido de los avisos", "1", "sonar ruido audio" },
-        new[] { "Qué datos muestra", "2", "bateria sobre el juego cartel fijo widgets hora clima dolar accion bitcoin cpu ram ping overlay" },
+        new[] { "Widgets sobre el juego", "2", "bateria sobre el juego cartel fijo widgets hora clima dolar accion bitcoin cpu ram ping overlay" },
         new[] { "Atajo Ctrl+Alt+B: mostrar u ocultar", "2", "teclado atajo cartel fijo overlay" },
         new[] { "Estilo", "2", "widgets tarjetas cristal pildoras lista" },
         new[] { "Tema", "3", "oscuro claro color apariencia playstation" },
         new[] { "Animación de carga", "3", "energia aura liquido combo" },
         new[] { "Modo noche: luz del control tenue", "3", "noche horario brillo luz" },
         new[] { "Colores del ícono", "3", "icono barra amarillo rojo verde porcentaje" },
-        new[] { "Create + Options (panel rápido) y Create + △ (batería)", "4", "panel menu control atajos ps triangulo" },
+        new[] { "Create + Options (panel rápido) y Create + △ (widgets)", "4", "panel menu control atajos ps triangulo" },
         new[] { "Activar los demás (volumen, música, captura y perfil)", "4", "volumen musica captura cancion atajos" },
         new[] { "Perfiles", "4", "perfil competitivo combinaciones" },
         new[] { "Copia de seguridad", "5", "backup guardar restaurar datos" },
@@ -2215,7 +2215,7 @@ class Interfaz
         return "Segoe UI Symbol";
     }
 
-    static readonly string[] Titulos = { "Dispositivos", "Controles", "Auriculares", "Teclados", "Mouse", "Otros dispositivos", "Configuración", "Agregar dispositivo", "Control", "Prueba del control", "Horas de juego", "Botones más usados", "Estadísticas de carga", "Alcance del Bluetooth", "Batería sobre el juego" };
+    static readonly string[] Titulos = { "Dispositivos", "Controles", "Auriculares", "Teclados", "Mouse", "Otros dispositivos", "Configuración", "Agregar dispositivo", "Control", "Prueba del control", "Horas de juego", "Botones más usados", "Estadísticas de carga", "Alcance del Bluetooth", "Widgets sobre el juego" };
     // Íconos de cada sección (dibujos incluidos en el programa)
     static readonly string[] Glifos = { "\uF11B", "\uF11B", "\uF025", "\uF11C", "\uF8CC", "\uF1E6", "\uF013", "\uF067", "\uF11B", "\uF11B", "\uF017", "\uF25A", "\uF0E7", "\uF012", "\uF009" };
     static readonly string[] Tipos = { "Dispositivo", "Control", "Auriculares", "Teclado", "Mouse", "Dispositivo" };
@@ -2846,13 +2846,13 @@ class Interfaz
             Panel(g, rt);
             Texto(g, "Atajos con el control", FNombre, CTexto, new Rectangle(rt.X + 20, rt.Y + 14, 300, 22), false);
             Texto(g, "Mantené apretado Create (a la izquierda del panel táctil) y tocá otro botón.", FSub, CGris, new Rectangle(rt.X + 20, rt.Y + 36, rt.Width - 40, 20), false);
-            LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 64, rt.Width - 40, 36), "Create + Options (panel rápido) y Create + △ (batería)", "PanelRapido", 1);
+            LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 64, rt.Width - 40, 36), "Create + Options (panel rápido) y Create + △ (widgets)", "PanelRapido", 1);
             LineaAjuste(g, new Rectangle(rt.X + 20, rt.Y + 100, rt.Width - 40, 36), "Activar los demás (volumen, música, captura y perfil)", "AtajosControl", 0);
             if (PerfilEditando < 0)
             {
                 // Lista de atajos en dos columnas, para que entre todo
                 var atajos = new[] {
-                    new[] { "Options", "Panel rápido" }, new[] { "△", "Batería en el juego" },
+                    new[] { "Options", "Panel rápido" }, new[] { "△", "Mostrar widgets" },
                     new[] { "↑", "Subir volumen" }, new[] { "↓", "Bajar volumen" },
                     new[] { "← / →", "Canción ant. / sig." }, new[] { "○", "Pausa / play" },
                     new[] { "□", "Sacar captura" }, new[] { "R1", "Siguiente perfil" } };
@@ -2955,9 +2955,9 @@ class Interfaz
     {
         var r = new Rectangle(x0, y0, ancho, AltoDatosCartel);
         Panel(g, r);
-        Texto(g, "Qué datos muestra", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 300, 22), false);
-        MarcarSi(g, Rectangle.Inflate(r, -6, -2), "Qué datos muestra");
-        Texto(g, "Tocá para prender o apagar. Se pueden elegir varios.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 170, 20), false);
+        Texto(g, "Widgets sobre el juego", FNombre, CTexto, new Rectangle(r.X + 20, r.Y + 14, 300, 22), false);
+        MarcarSi(g, Rectangle.Inflate(r, -6, -2), "Widgets sobre el juego");
+        Texto(g, "Tocá los datos que querés ver. Se pueden elegir varios.", FSub, CGris, new Rectangle(r.X + 20, r.Y + 36, r.Width - 170, 20), false);
         bool vis = CartelVisible != null && CartelVisible();
         Boton(g, new Rectangle(r.Right - 20 - 120, r.Y + 16, 120, 34), vis ? "Ocultar" : "Mostrar", vis ? "\uF00D" : "\uF04B", true, true, AlAlternarCartel);
         int y = r.Y + 62;
@@ -6459,7 +6459,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.0.5";
+    public const string Version = "3.0.6";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6623,9 +6623,13 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Panel rápido: cada opción tiene su dibujito para encontrarla más rápido.",
+            "La batería sobre el juego ahora se llama Widgets sobre el juego, en toda la app."
+        },
         new[] {
             "La batería sobre el juego muestra 10 barritas de rojo a verde.",
             "La hora lleva el clima al lado, en la misma tarjeta (si el clima está prendido).",
@@ -6820,7 +6824,7 @@ class PanelRapido : Form
             case "der": Cambiar(+1); break;
             case "x": Elegir(); break;
             case "o": Cerrar(); return;
-            case "triangulo": app.AlternarCartel(); Aviso(app.CartelVisible ? "Batería en el juego: visible" : "Batería en el juego: oculta"); break;
+            case "triangulo": app.AlternarCartel(); Aviso(app.CartelVisible ? "Widgets sobre el juego: visibles" : "Widgets sobre el juego: ocultos"); break;
             case "cuadrado": foreach (var d in Controles()) app.Buscar(d.Clave); Aviso("El control vibra y parpadea"); break;
         }
         Invalidate();
@@ -6960,7 +6964,7 @@ class PanelRapido : Form
                 new[] { "Perfil", perfiles.Count == 0 ? "Sin perfiles" : act >= 0 && act < perfiles.Count ? perfiles[act].Nombre : "Ninguno", "<>" },
                 new[] { "Luz del control", NombresLuces[iLuz], "<>" },
                 new[] { "Modo ahorro", primero != null && AppBandeja.LeerAhorro(primero.Clave) ? "Activado" : "Desactivado", "" },
-                new[] { "Batería encima del juego", (app.CartelVisible ? "Visible" : "Oculta") + "  ·  △", "" },
+                new[] { "Widgets sobre el juego", (app.CartelVisible ? "Visibles" : "Ocultos") + "  ·  △", "" },
                 new[] { "Volumen de la PC", vol < 0 ? "–" : vol + "%", "<>" },
                 new[] { "Encontrar el control", "Vibra y parpadea  ·  □", "" },
                 new[] { "Al terminar de cargar", OpcionesCargar[Math.Max(0, Math.Min(2, AppBandeja.LeerInt("AlCargar", 0)))], "<>" },
@@ -6979,7 +6983,9 @@ class PanelRapido : Form
                         using (var p = new Pen(Color.White, 2)) g.DrawPath(p, path);
                     }
                 Color oscuro = Color.FromArgb(10, 16, 36);   // sobre la fila blanca elegida
-                T(g, filas[i][0], fN, s ? oscuro : texto, new Rectangle(r.X + 14, r.Y, 210, r.Height), false);
+                // Dibujito de cada opción, para encontrarla más rápido
+                Iconos.Dibujar(g, IconosFilas[Math.Min(i, IconosFilas.Length - 1)], 15, s ? oscuro : Color.FromArgb(110, 165, 255), new RectangleF(r.X + 12, r.Y, 22, r.Height));
+                T(g, filas[i][0], fN, s ? oscuro : texto, new Rectangle(r.X + 42, r.Y, 200, r.Height), false);
                 string val = filas[i][1];
                 if (filas[i][2] == "<>") val = "‹  " + val + "  ›";
                 T(g, val, fR, s ? oscuro : gris, new Rectangle(r.X + 200, r.Y, r.Width - 214, r.Height), true, true);
@@ -6987,17 +6993,20 @@ class PanelRapido : Form
                     using (var b = new SolidBrush(Color.FromArgb(255, (col >> 16) & 255, (col >> 8) & 255, col & 255))) g.FillEllipse(b, r.X + 196, r.Y + 13, 14, 14);
                 if (i + Primera == (int)Op.Volumen && vol >= 0)
                 {
-                    using (var b = new SolidBrush(Color.FromArgb(38, 54, 98))) g.FillRectangle(b, r.X + 14, r.Bottom - 6, 180, 3);
-                    using (var b = new SolidBrush(azul)) g.FillRectangle(b, r.X + 14, r.Bottom - 6, 180 * vol / 100f, 3);
+                    using (var b = new SolidBrush(Color.FromArgb(38, 54, 98))) g.FillRectangle(b, r.X + 42, r.Bottom - 6, 160, 3);
+                    using (var b = new SolidBrush(azul)) g.FillRectangle(b, r.X + 42, r.Bottom - 6, 160 * vol / 100f, 3);
                 }
                 y += 44;
             }
 
             // Pie: ayuda o mensaje
-            string pie = DateTime.Now < mensajeHasta ? mensaje : "↑↓ moverse  ✕ elegir  △ batería  □ encontrar  ○ cerrar";
+            string pie = DateTime.Now < mensajeHasta ? mensaje : "↑↓ moverse  ✕ elegir  △ widgets  □ encontrar  ○ cerrar";
             T(g, pie, fS, DateTime.Now < mensajeHasta ? Color.FromArgb(255, 200, 90) : gris, new Rectangle(12, y + 6, 416, 26), true);
         }
     }
+
+    // Perfil, luz, ahorro, widgets, volumen, encontrar, al cargar, apagar, abrir, cerrar
+    static readonly string[] IconosFilas = { "\uF1DE", "\uF53F", "\uF06C", "\uF009", "\uF028", "\uF601", "\uF0E7", "\uF011", "\uF08E", "\uF00D" };
 
     static void T(Graphics g, string s, Font f, Color c, Rectangle r, bool centro, bool derecha = false)
     {
