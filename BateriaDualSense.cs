@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.1.0.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.1.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -6748,7 +6748,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.1.0";
+    public const string Version = "3.1.1";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6912,9 +6912,13 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Arreglado: el panel rápido se iba subiendo solo en pantallas bajitas. Ahora se achica para entrar entero.",
+            "Panel rápido: nueva opción \"Rango de Rocket League\" dentro de Widgets sobre el juego."
+        },
         new[] {
             "Rocket League: al terminar cada partida con rango, la app lee sola tus puntos, tu rango y la división.",
             "El widget muestra tus puntos, lo que ganaste o perdiste y cuánto te falta para subir.",
@@ -7065,7 +7069,13 @@ class PanelRapido : Form
     readonly AppBandeja app;
     IntPtr anterior;
     int sel = 0;   // posición en Filas()
-    float esc = 1;
+    float esc = 1, escBase = 1;
+    // Si el panel no entra en la pantalla (pantallas bajitas), se achica para que entre entero
+    void Escala(Rectangle pant)
+    {
+        int h = AltoTotal();
+        esc = Math.Min(escBase, (pant.Height - 24) / (float)h);
+    }
     DateTime confirmarApagar = DateTime.MinValue;
     string mensaje; DateTime mensajeHasta;
 
@@ -7073,9 +7083,10 @@ class PanelRapido : Form
     enum Op { Perfil = 1, Luz, Ahorro, Cartel, Volumen, Buscar, AlCargar, Apagar, Abrir, Cerrar }
     // Debajo de "Widgets sobre el juego", cuando están visibles, aparecen sus opciones (códigos 100 + n)
     const int Sub = 100;
-    static readonly string[] SubNombres = { "Hora", "Clima", "Recursos de la PC", "Dólar", "Tiempo de juego", "Estilo" };
-    static readonly string[] SubClaves = { "CF_Hora", "CF_Clima", "CF_PC", "CF_Dolar", "CF_Juego", "CF_Estilo" };
-    static readonly string[] SubIconos = { "\uF017", "\uF6C4", "\uF2DB", "\uF53A", "\uF11B", "\uF009" };
+    static readonly string[] SubNombres = { "Hora", "Clima", "Recursos de la PC", "Dólar", "Tiempo de juego", "Rango de Rocket League", "Estilo" };
+    static readonly string[] SubClaves = { "CF_Hora", "CF_Clima", "CF_PC", "CF_Dolar", "CF_Juego", "CF_RL", "CF_Estilo" };
+    static readonly string[] SubIconos = { "\uF017", "\uF6C4", "\uF2DB", "\uF53A", "\uF11B", "\uF091", "\uF009" };
+    const int KEstilo = 6;   // la última opción (Estilo) no es interruptor: cambia con ‹ ›
     const int AltoFila = 44, AltoSub = 34;
 
     // Filas que se ven ahora, en orden
@@ -7105,7 +7116,7 @@ class PanelRapido : Form
         KeyPreview = true;
         DoubleBuffered = true;
         BackColor = Color.FromArgb(12, 20, 44);   // azul noche, estilo PlayStation
-        using (var g = CreateGraphics()) esc = g.DpiX / 96f;
+        using (var g = CreateGraphics()) esc = escBase = g.DpiX / 96f;
         Size = new Size((int)(440 * esc), (int)(AltoTotal() * esc));
         var reloj = new System.Windows.Forms.Timer { Interval = 500 };
         reloj.Tick += (s, e) => { if (Visible) AjustarTamano(); Invalidate(); };   // refrescar batería, volumen y filas
@@ -7122,11 +7133,14 @@ class PanelRapido : Form
     // Si aparecen o desaparecen filas, el panel cambia de alto (queda centrado)
     void AjustarTamano()
     {
-        int alto = (int)(AltoTotal() * esc);
-        if (alto == Height) return;
+        var pant = Screen.FromHandle(Handle).Bounds;
+        Escala(pant);
+        int alto = (int)(AltoTotal() * esc), ancho = (int)(440 * esc);
+        if (alto == Height && ancho == Width) return;
         int centro = Top + Height / 2;
-        Size = new Size((int)(440 * esc), alto);
-        Top = centro - alto / 2;
+        Size = new Size(ancho, alto);
+        // Que quede centrado donde estaba, pero siempre adentro de la pantalla (antes se iba subiendo solo)
+        Location = new Point(pant.X + (pant.Width - Width) / 2, Math.Max(pant.Y + 8, Math.Min(pant.Bottom - Height - 8, centro - Height / 2)));
         var vieja = Region;
         using (var forma = Dibujo.Redondeado(new RectangleF(0, 0, Width, Height), 16 * esc)) Region = new Region(forma);
         if (vieja != null) vieja.Dispose();
@@ -7137,6 +7151,7 @@ class PanelRapido : Form
     {
         anterior = GetForegroundWindow();
         var pant = Screen.FromHandle(anterior).Bounds;
+        Escala(pant);
         Size = new Size((int)(440 * esc), (int)(AltoTotal() * esc));
         Location = new Point(pant.X + (pant.Width - Width) / 2, pant.Y + (pant.Height - Height) / 2);
         var viejaRegion = Region;
@@ -7204,7 +7219,7 @@ class PanelRapido : Form
             {
                 sel = i;
                 float x = e.X / esc; int c = l[i];
-                if ((c == (int)Op.Perfil || c == (int)Op.Luz || c == (int)Op.Volumen || c == (int)Op.AlCargar || c == Sub + 5) && x > 230) Cambiar(x > 380 ? +1 : x < 260 ? -1 : +1);
+                if ((c == (int)Op.Perfil || c == (int)Op.Luz || c == (int)Op.Volumen || c == (int)Op.AlCargar || c == Sub + KEstilo) && x > 230) Cambiar(x > 380 ? +1 : x < 260 ? -1 : +1);
                 else Elegir();
                 Invalidate();
                 break;
@@ -7219,7 +7234,7 @@ class PanelRapido : Form
     {
         var ctl = Controles();
         int cod = Actual();
-        if (cod == Sub + 5)   // estilo de los widgets
+        if (cod == Sub + KEstilo)   // estilo de los widgets
         {
             int n = Widgets.Estilos.Length, e = AppBandeja.LeerInt("CF_Estilo", 1);
             AppBandeja.GuardarInt("CF_Estilo", ((e + dir) % n + n) % n);
@@ -7265,7 +7280,7 @@ class PanelRapido : Form
         if (cod >= Sub)
         {
             int k = cod - Sub;
-            if (k == 5) { Cambiar(+1); return; }
+            if (k == KEstilo) { Cambiar(+1); return; }
             int pred = k == 0 ? 1 : 0;
             bool on = AppBandeja.LeerInt(SubClaves[k], pred) != 0;
             AppBandeja.GuardarInt(SubClaves[k], on ? 0 : 1);
@@ -7369,7 +7384,7 @@ class PanelRapido : Form
                     else using (var pe = new Pen(Color.FromArgb(60, 110, 165, 255), 2)) g.DrawLine(pe, 30, y + 2, 30, y + AltoSub - 6);   // guía: son parte de Widgets
                     Iconos.Dibujar(g, SubIconos[k], 13, s ? oscuro : Color.FromArgb(40, 205, 175), new RectangleF(rs.X + 10, rs.Y, 20, rs.Height));
                     T(g, SubNombres[k], fS, s ? oscuro : texto, new Rectangle(rs.X + 38, rs.Y, 200, rs.Height), false);
-                    if (k == 5)
+                    if (k == KEstilo)
                     {
                         int est = Math.Max(0, Math.Min(Widgets.Estilos.Length - 1, AppBandeja.LeerInt("CF_Estilo", 1)));
                         T(g, "‹  " + Widgets.Estilos[est] + "  ›", fS, s ? oscuro : gris, new Rectangle(rs.X + 180, rs.Y, rs.Width - 192, rs.Height), true, true);
