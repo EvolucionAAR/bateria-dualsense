@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.1.8.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.9.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -6923,7 +6923,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.1.8";
+    public const string Version = "3.1.9";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -7087,9 +7087,15 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.1.8", "3.1.7", "3.1.6", "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.1.9", "3.1.8", "3.1.7", "3.1.6", "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Rocket League: el modo (1v1, 2v2, 3v3) se cuenta mejor.",
+            "Si no puede leer el +/−, lo calcula con la partida anterior.",
+            "Si la tabla todavía no apareció, reintenta cada 2 segundos.",
+            "Se borró un 1v1 equivocado que guardaban las versiones anteriores."
+        },
         new[] {
             "Si estás jugando, la ventana no se abre sola encima del juego.",
             "En su lugar llega una notificación: tocándola se abre."
@@ -7688,7 +7694,16 @@ static class LectorRL
     public static bool Encendido { get { return DatosCartel.Activo("CF_RL") && AppBandeja.LeerInt("RL_Auto", 1) == 1; } }
 
     static SynchronizationContext ui;
-    public static void Iniciar() { ui = SynchronizationContext.Current; if (reloj == null) reloj = new System.Threading.Timer(_ => Tick(), null, 4000, 2000); }
+    public static void Iniciar()
+    {
+        // Una sola vez: la 3.1.5–3.1.8 a veces guardaba una partida de 2v2 como 1v1; se borra ese 1v1 equivocado
+        if (AppBandeja.LeerInt("RL_Arreglo319", 0) == 0)
+        {
+            AppBandeja.GuardarInt("RL_Arreglo319", 1);
+            foreach (var k in new[] { "RL_Pts_0", "RL_Cambio_0", "RL_Cuando_0" }) AppBandeja.BorrarValor(k);
+            if (AppBandeja.LeerInt("RL_Modo", 1) == 0) AppBandeja.GuardarInt("RL_Modo", 1);
+        }
+        ui = SynchronizationContext.Current; if (reloj == null) reloj = new System.Threading.Timer(_ => Tick(), null, 4000, 2000); }
 
     // ---- Diario de lo que hace (para saber por qué no leyó algo) ----
     static readonly string Carpeta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaDualSense");
@@ -7769,7 +7784,7 @@ static class LectorRL
                 if (res == null)
                 {
                     Diario("No encontré tu fila. Tabla: " + string.Join(" ", pt.Select(q => q.T)) + " | Nombre: " + string.Join(" ", (pn ?? new List<Palabra>()).Select(q => q.T)));
-                    reintento = DateTime.Now.AddSeconds(4); return;
+                    reintento = DateTime.Now.AddSeconds(2); return;
                 }
                 Guardar(res);
                 Diario("Leído: modo " + res.Modo + ", " + DatosCartel.RangosRL[res.Rango] + " div " + (res.Div + 1) + ", puntos " + res.Puntos + ", cambio " + res.Cambio);
@@ -8077,8 +8092,7 @@ while ($true) {
         if (mejor < 0 || mejorSim < 60) return null;
 
         var res = new Resultado { Rango = rango, Div = div, Puntos = filas[mejor].Item2 };
-        int n2 = filas.Count;
-        res.Modo = n2 <= 2 ? 0 : n2 <= 4 ? 1 : n2 <= 6 ? 2 : -1;
+        res.Modo = Modo(tabla);
         var c = filas[mejor].Item4;
         int cv; bool signo;
         if (c != null && EsCambio(c.T, out cv, out signo))
@@ -8096,6 +8110,29 @@ while ($true) {
         return res;
     }
 
+    // El modo sale de contar jugadores por equipo en la columna "PUNTAJE" (cada equipo tiene su encabezado).
+    // Los puntos de los que se fueron se leen mal (están apagados), por eso no se cuentan esos.
+    public static int Modo(List<Palabra> tabla)
+    {
+        var enc = tabla.Where(q => Normal(q.T).StartsWith("PUNTAJ") || Normal(q.T) == "SCORE").OrderBy(q => q.CY).ToList();
+        if (enc.Count == 0) return -1;
+        int maximo = 0;
+        for (int i = 0; i < enc.Count; i++)
+        {
+            float desde = enc[i].CY + 0.01f, hasta = i + 1 < enc.Count ? enc[i + 1].CY - 0.01f : enc[i].CY + 0.2f;
+            var filas = new List<float>();
+            foreach (var q in tabla)
+            {
+                if (q.CY <= desde || q.CY >= hasta || Math.Abs(q.CX - enc[i].CX) > 0.035f) continue;
+                string t = q.T.Trim('.', ',', '@', '|');
+                if (t.Length == 0 || t.Length > 4 || !t.All(char.IsDigit)) continue;
+                if (!filas.Any(y => Math.Abs(y - q.CY) < 0.015f)) filas.Add(q.CY);
+            }
+            maximo = Math.Max(maximo, filas.Count);
+        }
+        return maximo >= 1 && maximo <= 3 ? maximo - 1 : -1;
+    }
+
     static void Guardar(Resultado r)
     {
         int m = r.Modo >= 0 ? r.Modo : DatosCartel.ModoRL;
@@ -8105,8 +8142,17 @@ while ($true) {
         if (div < 0) div = DatosCartel.RangoRL(m) == r.Rango ? DatosCartel.DivRL(m) : 0;   // no se leyó: queda la que estaba
         r.Div = div;
         AppBandeja.GuardarInt("RL_Div_" + m, div);
+        // Si no se pudo leer el +/−, sale de la diferencia con la última partida (si fue hace poco)
+        if (r.Cambio == int.MinValue)
+        {
+            int antes = DatosCartel.PuntosRL(m);
+            long cuando = AppBandeja.LeerInt("RL_Cuando_" + m, 0);
+            long ahora = (long)(DateTime.Now - new DateTime(2026, 1, 1)).TotalMinutes;
+            r.Cambio = antes != int.MinValue && ahora - cuando < 180 && Math.Abs(r.Puntos - antes) <= 40 ? r.Puntos - antes : 0;
+        }
+        AppBandeja.GuardarInt("RL_Cuando_" + m, (int)(DateTime.Now - new DateTime(2026, 1, 1)).TotalMinutes);
         AppBandeja.GuardarInt("RL_Pts_" + m, r.Puntos);
-        AppBandeja.GuardarInt("RL_Cambio_" + m, r.Cambio == int.MinValue ? 0 : r.Cambio);
+        AppBandeja.GuardarInt("RL_Cambio_" + m, r.Cambio);
         DatosCartel.Aprender(m, r.Rango, r.Div, r.Puntos);
         UltimaLectura = DateTime.Now;
     }
