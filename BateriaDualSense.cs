@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.1.6.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.7.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -5555,6 +5555,10 @@ class CartelFijo : Form
 
     static readonly IntPtr ENCIMA = new IntPtr(-1);
     readonly System.Windows.Forms.Timer arriba = new System.Windows.Forms.Timer { Interval = 1000 };
+    // Animación de los puntos de Rocket League cuando suben o bajan
+    readonly System.Windows.Forms.Timer anim = new System.Windows.Forms.Timer { Interval = 30 };
+    int ptsPrevio = int.MinValue, animDesde, animHasta; string modoPrevio; DateTime animInicio;
+    const double DuracionAnim = 1.8;
     List<Dispositivo> datos = new List<Dispositivo>();
     float esc = 1;
 
@@ -5571,6 +5575,7 @@ class CartelFijo : Form
             SetWindowPos(Handle, ENCIMA, 0, 0, 0, 0, 0x1 | 0x2 | 0x10);
             try { Pintar(); } catch (Exception ex) { Registro.Error("Cartel fijo", ex); }   // solo redibuja si algo cambió
         };
+        anim.Tick += (s, e) => { try { Pintar(); } catch (Exception ex) { anim.Stop(); Widgets.AnimT = -1; Registro.Error("Animación de puntos", ex); } };
     }
 
     protected override bool ShowWithoutActivation { get { return true; } }
@@ -5592,7 +5597,7 @@ class CartelFijo : Form
 
     string firma = "";
 
-    public void Ocultar() { arriba.Stop(); if (IsHandleCreated) SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x80); }
+    public void Ocultar() { arriba.Stop(); anim.Stop(); Widgets.AnimT = -1; if (IsHandleCreated) SetWindowPos(Handle, IntPtr.Zero, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x80); }
 
     public bool Visible2 { get { return arriba.Enabled; } }
 
@@ -5601,6 +5606,31 @@ class CartelFijo : Form
         var controles = datos.FindAll(d => d.EsDualSense);
         int estilo = Math.Max(0, Math.Min(Widgets.Estilos.Length - 1, AppBandeja.LeerInt("CF_Estilo", 1)));
         var fichas = DatosCartel.Fichas(datos);
+        // ¿Cambiaron los puntos de Rocket League? → animación: el número cuenta hasta el nuevo y sube el +/− en color
+        var frl = fichas.Find(x => x.Puntos != null);
+        if (frl != null)
+        {
+            int pts = int.Parse(frl.Puntos);
+            if (ptsPrevio != int.MinValue && modoPrevio == frl.Etiqueta && pts != ptsPrevio && arriba.Enabled)
+            {
+                animDesde = ptsPrevio; animHasta = pts;
+                Widgets.AnimDelta = pts - animDesde;
+                animInicio = DateTime.Now; anim.Start();
+            }
+            ptsPrevio = pts; modoPrevio = frl.Etiqueta;
+            if (anim.Enabled)
+            {
+                double p = (DateTime.Now - animInicio).TotalSeconds / DuracionAnim;
+                if (p >= 1) { anim.Stop(); Widgets.AnimT = -1; }
+                else
+                {
+                    Widgets.AnimT = (float)p;
+                    double cuenta = Math.Min(1, p / 0.55); cuenta = 1 - Math.Pow(1 - cuenta, 3);   // cuenta rápido y frena
+                    frl.Puntos = ((int)Math.Round(animDesde + (animHasta - animDesde) * cuenta)).ToString();
+                }
+            }
+        }
+        else { anim.Stop(); Widgets.AnimT = -1; }
         var extras = new List<KeyValuePair<string, string>>();
         foreach (var x in fichas) extras.Add(new KeyValuePair<string, string>(x.Etiqueta, x.Valor + (string.IsNullOrEmpty(x.Sub) ? "" : (x.ColorSub != 0 ? "  " : " · ") + x.Sub)
             + (x.Puntos != null ? " · " + x.Puntos + (x.Cambio != 0 ? " (" + Widgets.TextoCambio(x.Cambio) + ")" : "") : "")));
@@ -5611,7 +5641,7 @@ class CartelFijo : Form
         sb.Append(estilo).Append('|');
         foreach (var d in controles) sb.Append(d.Nombre).Append(d.Porcentaje).Append(d.Cargando).Append(d.Lleno).Append(d.Restante).Append('|');
         foreach (var x in extras) sb.Append(x.Key).Append(x.Value).Append('|');
-        sb.Append(Screen.FromHandle(GetForegroundWindow()).Bounds);
+        sb.Append(Screen.FromHandle(GetForegroundWindow()).Bounds).Append(Widgets.AnimT);
         string f = sb.ToString();
         if (f == firma) return;
         firma = f;
@@ -5716,6 +5746,11 @@ class CartelFijo : Form
                     using (var c = new SolidBrush(sube ? Color.FromArgb(63, 200, 90) : Color.FromArgb(240, 82, 82)))
                         g.DrawString(cambio, fv, c, new RectangleF(14, y, A, AltoExtra), der);
                     g.DrawString(precio, fv, blanco, new RectangleF(14, y, A - anchoC - 4, AltoExtra), der);
+                }
+                else if (Widgets.AnimT >= 0 && x.Key.StartsWith("Rango "))
+                {
+                    // Rocket League cambiando: la fila en color y el +/− subiendo a la derecha
+                    using (var c = new SolidBrush(Widgets.ColorAnim(Color.White))) g.DrawString(x.Value, fv, c, new RectangleF(14, y, A, AltoExtra), der);
                 }
                 else g.DrawString(x.Value, fv, blanco, new RectangleF(14, y, A, AltoExtra), der);
                 y += AltoExtra;
@@ -5855,6 +5890,45 @@ static class Widgets
 
     public static string TextoCambio(int c) { return c > 0 ? "+" + c : "−" + (-c); }
 
+    // ---- Animación de puntos (la maneja el cartel): AnimT va de 0 a 1, -1 = sin animación ----
+    public static float AnimT = -1; public static int AnimDelta;
+    public static Color ColorAnim(Color normal)
+    {
+        if (AnimT < 0) return normal;
+        Color c = AnimDelta >= 0 ? Verde : Rojo;
+        float k = Math.Max(0f, (AnimT - 0.45f) / 0.55f);   // empieza en color y vuelve a blanco
+        return Color.FromArgb((int)(c.R + (normal.R - c.R) * k), (int)(c.G + (normal.G - c.G) * k), (int)(c.B + (normal.B - c.B) * k));
+    }
+    // El "+8" / "−10" que sale de los puntos y sube desvaneciéndose
+    public static void Flotante(Graphics g, float xDer, float yBase, float sube)
+    {
+        if (AnimT < 0 || AnimDelta == 0) return;
+        float e = 1 - (float)Math.Pow(1 - AnimT, 2);
+        int a = AnimT < 0.55f ? 255 : (int)(255 * Math.Max(0, 1 - (AnimT - 0.55f) / 0.45f));
+        float esc = 0.8f + 0.35f * (float)Math.Sin(Math.Min(1, AnimT / 0.25f) * Math.PI / 2);   // aparece creciendo
+        Color c = AnimDelta >= 0 ? Verde : Rojo;
+        using (var f = new Font("Segoe UI", 15 * esc, FontStyle.Bold, GraphicsUnit.Pixel))
+        using (var sf = new StringFormat { Alignment = StringAlignment.Far, LineAlignment = StringAlignment.Center })
+        {
+            var r = new RectangleF(xDer - 80, yBase - sube * e - 12, 80, 24);
+            using (var sombra = new SolidBrush(Color.FromArgb(a * 2 / 3, 0, 0, 0))) g.DrawString(TextoCambio(AnimDelta), f, sombra, new RectangleF(r.X + 1, r.Y + 1, r.Width, r.Height), sf);
+            using (var b = new SolidBrush(Color.FromArgb(a, c))) g.DrawString(TextoCambio(AnimDelta), f, b, r, sf);
+        }
+    }
+    // Brillo detrás de los puntos mientras cambian
+    static void Brillo(Graphics g, RectangleF r)
+    {
+        if (AnimT < 0) return;
+        int a = (int)(90 * Math.Max(0, 1 - AnimT));
+        if (a <= 0) return;
+        Color c = AnimDelta >= 0 ? Verde : Rojo;
+        using (var p = new GraphicsPath())
+        {
+            p.AddEllipse(r);
+            using (var b = new PathGradientBrush(p) { CenterColor = Color.FromArgb(a, c), SurroundColors = new[] { Color.FromArgb(0, c) } }) g.FillEllipse(b, r);
+        }
+    }
+
     // 10 barritas: se prenden tantas como la batería (de a 10%)
     public static void Barritas(Graphics g, RectangleF r, int porcentaje)
     {
@@ -5975,9 +6049,11 @@ static class Widgets
                     using (var p = Dibujo.Redondeado(ri2, 8)) using (var b = new SolidBrush(Color.FromArgb(55, ar))) g.FillPath(b, p);
                     Icono(g, f.Icono, 12, ar, ri2);
                     TextoAjustado(g, f.Etiqueta, 11, 9, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(rw.X + 42, rw.Y + 13, 110, 20), StringAlignment.Near);
-                    if (f.Cambio != 0) TextoAjustado(g, TextoCambio(f.Cambio), 12, 9, FontStyle.Bold, f.Cambio > 0 ? Verde : Rojo, new RectangleF(rw.Right - 70, rw.Y + 12, 58, 18), StringAlignment.Far);
+                    if (f.Cambio != 0 && AnimT < 0) TextoAjustado(g, TextoCambio(f.Cambio), 12, 9, FontStyle.Bold, f.Cambio > 0 ? Verde : Rojo, new RectangleF(rw.Right - 70, rw.Y + 12, 58, 18), StringAlignment.Far);
                     TextoAjustado(g, f.Valor + (f.Sub != null ? " · " + f.Sub : ""), 16, 10, FontStyle.Bold, Color.White, new RectangleF(rw.X + 10, rw.Y + 35, 150, 24), StringAlignment.Near);
-                    TextoAjustado(g, f.Puntos, 22, 14, FontStyle.Bold, Color.White, new RectangleF(rw.Right - 80, rw.Y + 28, 68, 30), StringAlignment.Far);
+                    Brillo(g, new RectangleF(rw.Right - 92, rw.Y + 20, 90, 46));
+                    TextoAjustado(g, f.Puntos, 22, 14, FontStyle.Bold, ColorAnim(Color.White), new RectangleF(rw.Right - 80, rw.Y + 28, 68, 30), StringAlignment.Far);
+                    Flotante(g, rw.Right - 12, rw.Y + 30, 18);
                     if (f.Avance >= 0)
                     {
                         var rb = new RectangleF(rw.X + 10, rw.Y + 62, 96, 5);
@@ -6050,9 +6126,13 @@ static class Widgets
                 {
                     TextoAjustado(g, f.Valor, 12, 9, FontStyle.Bold, Color.White, new RectangleF(r.X + 47, r.Y + 6, 96, 18), StringAlignment.Near);
                     TextoAjustado(g, f.Etiqueta + (f.Sub != null ? " · " + f.Sub : ""), 10, 8, FontStyle.Regular, Color.FromArgb(200, 200, 212), new RectangleF(r.X + 47, r.Y + 24, 96, 16), StringAlignment.Near);
-                    TextoAjustado(g, f.Puntos + (f.Cambio != 0 ? "" : ""), 15, 10, FontStyle.Bold, Color.White, new RectangleF(r.X + 140, r.Y + 5, W - 140 - 16 - (f.Cambio != 0 ? 34 : 0), 20), StringAlignment.Far);
-                    if (f.Cambio != 0) TextoAjustado(g, TextoCambio(f.Cambio), 11, 8, FontStyle.Bold, f.Cambio > 0 ? Verde : Rojo, new RectangleF(W - 16 - 32, r.Y + 7, 32, 18), StringAlignment.Far);
-                    TextoAjustado(g, f.Nota ?? "", 10, 7, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(r.X + 140, r.Y + 24, W - 140 - 16, 16), StringAlignment.Far);
+                    Brillo(g, new RectangleF(W - 110, r.Y - 4, 96, 34));
+                    TextoAjustado(g, f.Puntos, 15, 10, FontStyle.Bold, ColorAnim(Color.White), new RectangleF(r.X + 140, r.Y + 5, W - 140 - 16 - (f.Cambio != 0 ? 34 : 0), 20), StringAlignment.Far);
+                    if (f.Cambio != 0 && AnimT < 0) TextoAjustado(g, TextoCambio(f.Cambio), 11, 8, FontStyle.Bold, f.Cambio > 0 ? Verde : Rojo, new RectangleF(W - 16 - 32, r.Y + 7, 32, 18), StringAlignment.Far);
+                    Flotante(g, W - 14, r.Y + 16, 10);
+                    string nc = f.Nota ?? ""; int ip = nc.IndexOf(" para "); if (ip < 0) ip = nc.IndexOf(" a "); if (nc.StartsWith("a punto")) ip = nc.LastIndexOf(" a ");
+                    if (ip > 0) nc = nc.Substring(0, ip);   // corto: "faltan ~4" / "a punto de subir"
+                    TextoAjustado(g, nc, 10, 7, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(r.X + 140, r.Y + 24, W - 140 - 16, 16), StringAlignment.Far);
                     y += alto + gap;
                     continue;
                 }
@@ -6811,7 +6891,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.1.6";
+    public const string Version = "3.1.7";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6975,9 +7055,14 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.1.6", "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.1.7", "3.1.6", "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Rocket League: animación al ganar o perder puntos.",
+            "El número cuenta hasta el nuevo y sube el +/− en verde o rojo.",
+            "Se puede probar con los botones −10 / +10 de En el juego."
+        },
         new[] {
             "Estilo Lista: se agranda solo para que ningún texto se corte.",
             "Rocket League: lo que falta para subir va en su propia fila.",
