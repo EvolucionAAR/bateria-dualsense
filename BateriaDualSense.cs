@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.0.9.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.0.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -487,6 +487,17 @@ class AppBandeja : ApplicationContext
         try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue(nombre, valor); } catch { }
     }
 
+    public static string LeerTexto(string nombre, string predeterminado)
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveApp)) { var v = k == null ? null : k.GetValue(nombre) as string; return v ?? predeterminado; } }
+        catch { return predeterminado; }
+    }
+
+    public static void GuardarTexto(string nombre, string valor)
+    {
+        try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue(nombre, valor ?? ""); } catch { }
+    }
+
     public static void BorrarValor(string nombre)
     {
         try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.DeleteValue(nombre, false); } catch { }
@@ -588,6 +599,7 @@ class AppBandeja : ApplicationContext
         escucha = new EscuchaDispositivos();
         espera.Tick += (s, e) => { espera.Stop(); Actualizar(); };
         escucha.Cambio += () => { espera.Stop(); espera.Start(); RadioBT.Consultar(); };
+        LectorRL.Iniciar();
         escucha.Atajo += () => AlternarCartel();
         if (AtajoActivado()) escucha.ActivarAtajo(true);
 
@@ -1332,6 +1344,7 @@ class AppBandeja : ApplicationContext
         vigia.Stop();
         microfono.Stop();
         foreach (var l in lectores.Values) l.Detener();
+        LectorRL.Detener();
         Juegos.Guardar(true);
         Botones.Guardar(true);
         if (escucha != null) { escucha.ActivarAtajo(false); escucha.DestroyHandle(); }
@@ -1730,6 +1743,53 @@ static class DatosCartel
     public static int ModoRL { get { return Math.Max(0, Math.Min(2, AppBandeja.LeerInt("RL_Modo", 1))); } }
     public static int RangoRL(int modo) { return Math.Max(0, Math.Min(RangosRL.Length - 1, AppBandeja.LeerInt("RL_Rango_" + modo, 0))); }
     public static int DivRL(int modo) { return Math.Max(0, Math.Min(3, AppBandeja.LeerInt("RL_Div_" + modo, 0))); }
+    // Puntos (MMR) que leyó la app de la pantalla final; int.MinValue = todavía no hay
+    public static int PuntosRL(int modo) { return AppBandeja.LeerInt("RL_Pts_" + modo, int.MinValue); }
+    public static int CambioRL(int modo) { return AppBandeja.LeerInt("RL_Cambio_" + modo, 0); }
+
+    // Dónde empieza cada rango (aproximado, de las tablas de la comunidad; cambia un poco cada temporada).
+    // Índices como RangosRL: 1 = Bronce I ... 22 = Supersonic Legend
+    static readonly int[] Inicio1v1 = { 0, 95, 155, 215, 275, 335, 395, 455, 515, 575, 635, 695, 755, 815, 875, 935, 995, 1055, 1115, 1175, 1235, 1295, 1355 };
+    static readonly int[] Inicio2v2 = { 0, 95, 155, 215, 275, 335, 395, 455, 515, 575, 635, 695, 755, 815, 902, 988, 1075, 1195, 1315, 1435, 1575, 1715, 1860 };
+    static int Limite(int modo, int r, int d)   // dónde empieza la división d (0..3) del rango r
+    {
+        var t = modo == 0 ? Inicio1v1 : Inicio2v2;
+        r = Math.Max(1, Math.Min(21, r));
+        // Las divisiones no son parejas: se ajustó con partidas reales de cada modo
+        var corte = modo == 0 ? new[] { 0, 0.07, 0.38, 0.70 } : new[] { 0, 0.30, 0.67, 0.87 };
+        return t[r] + (int)Math.Round((t[r + 1] - t[r]) * corte[Math.Max(0, Math.Min(3, d))]);
+    }
+
+    // Aprende de tus partidas: el máximo visto en cada división y el mínimo visto en la siguiente
+    public static void Aprender(int m, int r, int d, int pts)
+    {
+        string c = m + "_" + r + "_" + d;
+        int max = AppBandeja.LeerInt("RL_Max_" + c, int.MinValue), min = AppBandeja.LeerInt("RL_Min_" + c, int.MaxValue);
+        if (pts > max) AppBandeja.GuardarInt("RL_Max_" + c, pts);
+        if (pts < min) AppBandeja.GuardarInt("RL_Min_" + c, pts);
+    }
+
+    // Cuánto falta para la división siguiente: puntos, nombre de lo que sigue y avance (0 a 1). false si no se sabe.
+    public static bool FaltaRL(int m, out int falta, out string siguiente, out float avance)
+    {
+        falta = 0; siguiente = null; avance = 0;
+        int r = RangoRL(m), d = DivRL(m), pts = PuntosRL(m);
+        if (pts == int.MinValue || r <= 0 || r >= RangosRL.Length - 1) return false;
+        int desde = Limite(m, r, d);
+        int rs = d < 3 ? r : r + 1, ds = d < 3 ? d + 1 : 0;
+        int meta = d < 3 ? Limite(m, r, d + 1) : Limite(m, r + 1, 0);
+        // Corrige con lo que ya vio: la meta está por encima del máximo visto en tu división actual
+        // y como mucho en el mínimo visto en la siguiente
+        int max = AppBandeja.LeerInt("RL_Max_" + m + "_" + r + "_" + d, int.MinValue);
+        int min = AppBandeja.LeerInt("RL_Min_" + m + "_" + rs + "_" + ds, int.MaxValue);
+        if (max != int.MinValue && meta <= max) meta = max + 1;
+        if (min != int.MaxValue && min > pts && meta > min) meta = min;
+        falta = Math.Max(0, meta - pts);   // 0 = ya está en el límite: sube en cualquier momento
+        siguiente = d < 3 ? DivisionesRL[d + 1] : RangosRL[r + 1];
+        avance = meta > desde ? Math.Max(0f, Math.Min(1f, (pts - desde) / (float)(meta - desde))) : 0.9f;
+        return true;
+    }
+
     static readonly string[] RutasDolar = { "blue", "oficial", "bolsa" };
     public static readonly string[] Acciones = { "SPY", "AAPL", "MELI", "NVDA", "TSLA", "KO" };
 
@@ -1983,6 +2043,9 @@ static class DatosCartel
         public int ColorSub;         // 0 normal, 1 verde (sube), 2 rojo (baja)
         public string IconoExtra, ValorExtra;   // hora + clima: ícono y temperatura a la derecha
         public Color ColorIcono = Color.Empty;  // si tiene, el ícono usa este color (ej. el del rango)
+        public string Puntos, Nota;             // Rocket League: "611" y "faltan ~9 para Div. III"
+        public int Cambio;                      // lo que sumó o restó la última partida
+        public float Avance = -1;               // barrita de avance hacia la división siguiente
     }
 
     // Íconos (Font Awesome, incluida dentro del programa)
@@ -2063,8 +2126,16 @@ static class DatosCartel
             if (Activo("CF_RL"))
             {
                 int m = ModoRL, r = RangoRL(m);
-                l.Add(new Ficha { Grupo = 1, Icono = IcTrofeo, Etiqueta = "Rango " + ModosRL[m], Valor = RangosRL[r],
-                    Sub = r == 0 || r == RangosRL.Length - 1 ? null : DivisionesRL[DivRL(m)], ColorIcono = ColorRango(r) });
+                var fr = new Ficha { Grupo = 1, Icono = IcTrofeo, Etiqueta = "Rango " + ModosRL[m], Valor = RangosRL[r],
+                    Sub = r == 0 || r == RangosRL.Length - 1 ? null : DivisionesRL[DivRL(m)], ColorIcono = ColorRango(r) };
+                int pts = PuntosRL(m);
+                if (pts != int.MinValue)
+                {
+                    fr.Puntos = pts.ToString(); fr.Cambio = CambioRL(m);
+                    int falta; string sig; float av;
+                    if (FaltaRL(m, out falta, out sig, out av)) { fr.Nota = falta == 0 ? "a punto de subir a " + sig : "faltan ~" + falta + " para " + sig; fr.Avance = falta == 0 ? 1 : av; }
+                }
+                l.Add(fr);
             }
             if (Activo("CF_Pausa"))
             {
@@ -2159,6 +2230,7 @@ class Interfaz
         new[] { "Atajo Ctrl+Alt+B: mostrar u ocultar", "2", "teclado atajo cartel fijo overlay" },
         new[] { "Estilo", "2", "widgets tarjetas cristal pildoras lista" },
         new[] { "Rango RL: modo", "2", "rocket league rango ranked diamante campeon" },
+        new[] { "Leer de la pantalla", "2", "rocket league puntos mmr leer pantalla automatico" },
         new[] { "Tema", "3", "oscuro claro color apariencia playstation" },
         new[] { "Animación de carga", "3", "energia aura liquido combo" },
         new[] { "Modo noche: luz del control tenue", "3", "noche horario brillo luz" },
@@ -3036,7 +3108,7 @@ class Interfaz
         }
     }
 
-    const int AltoGrupoCartel = 62, AltoOpcionesCartel = 14 + 6 * 42;
+    const int AltoGrupoCartel = 62, AltoOpcionesCartel = 14 + 8 * 42;
     int AltoDatosCartel { get { return 62 + DatosCartel.Grupos.Length * AltoGrupoCartel; } }
 
     int AltoAtajos { get { return 64 + 72 + (PerfilEditando < 0 ? 4 * 34 + 8 : 0) + 6; } }
@@ -3080,6 +3152,49 @@ class Interfaz
             op => { AppBandeja.GuardarInt("RL_Modo", op); if (AlCambiar != null) AlCambiar(); });
         oy += 42;
         FilaRango(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), modo);
+        oy += 42;
+        FilaPuntos(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), modo);
+        oy += 42;
+        FilaChips(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), "Leer de la pantalla", new[] { "Sí, al terminar cada partida", "No" },
+            AppBandeja.LeerInt("RL_Auto", 1) == 1 ? 0 : 1, op => { AppBandeja.GuardarInt("RL_Auto", op == 0 ? 1 : 0); if (AlCambiar != null) AlCambiar(); });
+    }
+
+    // "Tus puntos": los que leyó de la pantalla, con botones para corregirlos a mano
+    void FilaPuntos(Graphics g, Rectangle r, int modo)
+    {
+        int pts = DatosCartel.PuntosRL(modo);
+        Texto(g, "Tus puntos en " + DatosCartel.ModosRL[modo], FMenu, CTexto, new Rectangle(r.X, r.Y, 150, r.Height), false);
+        int x0 = r.X + 150, gap = 6;
+        string[] et = { "−10", "−1", "+1", "+10" }; int[] val = { -10, -1, 1, 10 };
+        int wb = 46, wc = r.Right - x0 - 4 * wb - 4 * gap;
+        var caja = new Rectangle(x0 + 2 * (wb + gap), r.Y, wc, r.Height);
+        using (var path = Dibujo.Redondeado(caja, Redondez(caja)))
+        {
+            using (var b = new SolidBrush(CCaja)) g.FillPath(b, path);
+            using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+        }
+        string txt = pts == int.MinValue ? "Todavía sin leer" : pts + " puntos";
+        Texto(g, txt, FSub, pts == int.MinValue ? CGris : CTexto, caja, true);
+        for (int i = 0; i < 4; i++)
+        {
+            int xb = i < 2 ? x0 + i * (wb + gap) : caja.Right + gap + (i - 2) * (wb + gap);
+            var b = new Rectangle(xb, r.Y, wb, r.Height);
+            bool h = b.Contains(Mouse);
+            using (var path = Dibujo.Redondeado(b, Redondez(b)))
+            {
+                using (var br = new SolidBrush(h ? CSel : CCaja)) g.FillPath(br, path);
+                using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, et[i], FSub, CTexto, b, true);
+            int d = val[i];
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(b, () =>
+            {
+                int actual = DatosCartel.PuntosRL(modo);
+                if (actual == int.MinValue) actual = 600;
+                AppBandeja.GuardarInt("RL_Pts_" + modo, Math.Max(0, actual + d));
+                if (AlCambiar != null) AlCambiar();
+            }));
+        }
     }
 
     // "‹ Diamante II ›" con el trofeo del color del rango, y la división al lado
@@ -5435,7 +5550,8 @@ class CartelFijo : Form
         int estilo = Math.Max(0, Math.Min(Widgets.Estilos.Length - 1, AppBandeja.LeerInt("CF_Estilo", 1)));
         var fichas = DatosCartel.Fichas(datos);
         var extras = new List<KeyValuePair<string, string>>();
-        foreach (var x in fichas) extras.Add(new KeyValuePair<string, string>(x.Etiqueta, x.Valor + (string.IsNullOrEmpty(x.Sub) ? "" : (x.ColorSub != 0 ? "  " : " · ") + x.Sub)));
+        foreach (var x in fichas) extras.Add(new KeyValuePair<string, string>(x.Etiqueta, x.Valor + (string.IsNullOrEmpty(x.Sub) ? "" : (x.ColorSub != 0 ? "  " : " · ") + x.Sub)
+            + (x.Puntos != null ? " · " + x.Puntos + (x.Cambio != 0 ? " (" + Widgets.TextoCambio(x.Cambio) + ")" : "") + (x.Nota != null ? " · " + x.Nota : "") : "")));
         var sb = new StringBuilder();
         sb.Append(estilo).Append('|');
         foreach (var d in controles) sb.Append(d.Nombre).Append(d.Porcentaje).Append(d.Cargando).Append(d.Lleno).Append(d.Restante).Append('|');
@@ -5674,6 +5790,8 @@ static class Widgets
         return Color.FromArgb(rr, gg, 70);
     }
 
+    public static string TextoCambio(int c) { return c > 0 ? "+" + c : "−" + (-c); }
+
     // 10 barritas: se prenden tantas como la batería (de a 10%)
     public static void Barritas(Graphics g, RectangleF r, int porcentaje)
     {
@@ -5731,7 +5849,7 @@ static class Widgets
         int filas = 0, c2 = 0;
         foreach (var f in fichas)
         {
-            if (f.IconoExtra != null) { if (c2 == 1) filas++; filas++; c2 = 0; }
+            if (f.IconoExtra != null || f.Puntos != null) { if (c2 == 1) filas++; filas++; c2 = 0; }
             else if (c2 == 1) { filas++; c2 = 0; } else c2 = 1;
         }
         if (c2 == 1) filas++;
@@ -5780,6 +5898,31 @@ static class Widgets
                     TextoAjustado(g, f.ValorExtra ?? "...", 22, 14, FontStyle.Bold, Color.White, new RectangleF(rw.Right - 82, rw.Y + 12, 70, 34), StringAlignment.Far);
                     string cielo = f.Sub != null && f.Sub.Contains(" · ") ? f.Sub.Substring(f.Sub.IndexOf(" · ") + 3) : f.Sub;   // sin repetir la temperatura
                     TextoAjustado(g, cielo, 11, 8, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(rw.Right - 160, rw.Y + 50, 148, 16), StringAlignment.Far);
+                    y += alto + gap;
+                    continue;
+                }
+                if (f.Puntos != null)
+                {
+                    // Rocket League con puntos: tarjeta ancha con rango, puntos y cuánto falta
+                    if (col == 1) { y += alto + gap; col = 0; }
+                    var rw = new RectangleF(1, y, W, alto);
+                    Color ar = f.ColorIcono.IsEmpty ? Acentos[1] : f.ColorIcono;
+                    Fondo(g, rw, 14, ar, false);
+                    var ri2 = new RectangleF(rw.X + 10, rw.Y + 10, 26, 26);
+                    using (var p = Dibujo.Redondeado(ri2, 8)) using (var b = new SolidBrush(Color.FromArgb(55, ar))) g.FillPath(b, p);
+                    Icono(g, f.Icono, 12, ar, ri2);
+                    TextoAjustado(g, f.Etiqueta, 11, 9, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(rw.X + 42, rw.Y + 13, 110, 20), StringAlignment.Near);
+                    if (f.Cambio != 0) TextoAjustado(g, TextoCambio(f.Cambio), 12, 9, FontStyle.Bold, f.Cambio > 0 ? Verde : Rojo, new RectangleF(rw.Right - 70, rw.Y + 12, 58, 18), StringAlignment.Far);
+                    TextoAjustado(g, f.Valor + (f.Sub != null ? " · " + f.Sub : ""), 16, 10, FontStyle.Bold, Color.White, new RectangleF(rw.X + 10, rw.Y + 35, 150, 24), StringAlignment.Near);
+                    TextoAjustado(g, f.Puntos, 22, 14, FontStyle.Bold, Color.White, new RectangleF(rw.Right - 80, rw.Y + 28, 68, 30), StringAlignment.Far);
+                    if (f.Avance >= 0)
+                    {
+                        var rb = new RectangleF(rw.X + 10, rw.Y + 62, 96, 5);
+                        using (var p = Dibujo.Redondeado(rb, 2.5f)) using (var b = new SolidBrush(Color.FromArgb(45, 255, 255, 255))) g.FillPath(b, p);
+                        var rl = new RectangleF(rb.X, rb.Y, Math.Max(5, rb.Width * f.Avance), rb.Height);
+                        using (var p = Dibujo.Redondeado(rl, 2.5f)) using (var b = new SolidBrush(ar)) g.FillPath(b, p);
+                        TextoAjustado(g, f.Nota, 10, 8, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(rw.X + 112, rw.Y + 57, W - 124, 16), StringAlignment.Far);
+                    }
                     y += alto + gap;
                     continue;
                 }
@@ -5840,6 +5983,16 @@ static class Widgets
                 var ri = new RectangleF(r.X + 7, r.Y + 7, 32, 32);
                 using (var b = new SolidBrush(Color.FromArgb(235, 20, 20, 26))) g.FillEllipse(b, ri);
                 Icono(g, f.Icono, 13, a, ri);
+                if (f.Puntos != null)
+                {
+                    TextoAjustado(g, f.Valor, 12, 9, FontStyle.Bold, Color.White, new RectangleF(r.X + 47, r.Y + 6, 96, 18), StringAlignment.Near);
+                    TextoAjustado(g, f.Etiqueta + (f.Sub != null ? " · " + f.Sub : ""), 10, 8, FontStyle.Regular, Color.FromArgb(200, 200, 212), new RectangleF(r.X + 47, r.Y + 24, 96, 16), StringAlignment.Near);
+                    TextoAjustado(g, f.Puntos + (f.Cambio != 0 ? "" : ""), 15, 10, FontStyle.Bold, Color.White, new RectangleF(r.X + 140, r.Y + 5, W - 140 - 16 - (f.Cambio != 0 ? 34 : 0), 20), StringAlignment.Far);
+                    if (f.Cambio != 0) TextoAjustado(g, TextoCambio(f.Cambio), 11, 8, FontStyle.Bold, f.Cambio > 0 ? Verde : Rojo, new RectangleF(W - 16 - 32, r.Y + 7, 32, 18), StringAlignment.Far);
+                    TextoAjustado(g, f.Nota ?? "", 10, 7, FontStyle.Regular, Color.FromArgb(170, 170, 182), new RectangleF(r.X + 140, r.Y + 24, W - 140 - 16, 16), StringAlignment.Far);
+                    y += alto + gap;
+                    continue;
+                }
                 TextoAjustado(g, f.Etiqueta, 12, 9, FontStyle.Regular, Color.FromArgb(215, 215, 225), new RectangleF(r.X + 47, r.Y, 96, alto), StringAlignment.Near);
                 bool conSub = !string.IsNullOrEmpty(f.Sub);
                 if (conSub)
@@ -5865,6 +6018,7 @@ static class Widgets
         if (controles.Count == 0) piezas.Add(Tuple.Create(DatosCartel.IcBateria(0), Color.Gray, "Sin control", (string)null, Color.Empty));
         foreach (var f in fichas)
         {
+            if (f.Puntos != null) { piezas.Add(Tuple.Create(f.Icono, f.ColorIcono.IsEmpty ? Acentos[f.Grupo] : f.ColorIcono, f.Valor + " · " + f.Puntos, f.Cambio != 0 ? TextoCambio(f.Cambio) : null, f.Cambio > 0 ? Verde : Rojo)); continue; }
             piezas.Add(Tuple.Create(f.Icono, f.ColorIcono.IsEmpty ? Acentos[f.Grupo] : f.ColorIcono, f.Valor, f.ColorSub != 0 ? f.Sub : null, f.ColorSub == 1 ? Verde : Rojo));
             if (f.IconoExtra != null) piezas.Add(Tuple.Create(f.IconoExtra, Acentos[2], f.ValorExtra ?? "...", (string)null, Color.Empty));   // el clima al lado de la hora
         }
@@ -6594,7 +6748,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.0.9";
+    public const string Version = "3.1.0";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6758,9 +6912,14 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Rocket League: al terminar cada partida con rango, la app lee sola tus puntos, tu rango y la división.",
+            "El widget muestra tus puntos, lo que ganaste o perdiste y cuánto te falta para subir.",
+            "Si alguna vez lee mal, corregí los puntos en Configuración → En el juego."
+        },
         new[] {
             "Nuevo widget: tu rango de Rocket League, con un trofeo del color del rango.",
             "Se elige en Configuración → En el juego: modo (1v1, 2v2 o 3v3), rango y división.",
@@ -7271,6 +7430,397 @@ class PanelRapido : Form
     }
 
     protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); }
+}
+// ---- Rocket League: lee tus puntos y tu rango de la pantalla de fin de partida ----
+// Solo mientras Rocket League está adelante: cada 2 s mira una franja chiquita de abajo al centro.
+// Cuando aparece "DIVISIÓN" (la pantalla final de las partidas con rango), lee la tabla con el
+// lector de texto de Windows y busca tu fila comparando tu nombre (el de abajo a la izquierda).
+static class LectorRL
+{
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+
+    public class Palabra { public float X, Y, W, H; public string T; public float CX { get { return X + W / 2; } } public float CY { get { return Y + H / 2; } } }
+    public class Resultado { public int Modo = -1, Rango = -1, Div = -1, Puntos = int.MinValue, Cambio = int.MinValue; }
+
+    static System.Threading.Timer reloj;
+    static int ocupado;
+    static bool yaLeido;
+    static DateTime ultimoRL = DateTime.MinValue, reintento = DateTime.MinValue;
+    static System.Diagnostics.Process ps;
+    static StreamWriter psIn; static StreamReader psOut;
+    static bool sinMotor;
+    static DateTime noAbrirHasta = DateTime.MinValue;
+    static readonly string Temp = Path.Combine(Path.GetTempPath(), "BateriaDualSense_rl.png");
+    public static DateTime UltimaLectura = DateTime.MinValue;
+
+    public static bool Encendido { get { return DatosCartel.Activo("CF_RL") && AppBandeja.LeerInt("RL_Auto", 1) == 1; } }
+
+    public static void Iniciar() { if (reloj == null) reloj = new System.Threading.Timer(_ => Tick(), null, 4000, 2000); }
+    public static void Detener() { try { if (reloj != null) reloj.Dispose(); } catch { } reloj = null; CerrarOcr(); }
+
+    static void Tick()
+    {
+        if (Interlocked.Exchange(ref ocupado, 1) == 1) return;
+        try
+        {
+            Rectangle pant;
+            if (!Encendido || sinMotor || !RocketAdelante(out pant))
+            {
+                if (ps != null && (DateTime.Now - ultimoRL).TotalSeconds > 90) CerrarOcr();
+                return;
+            }
+            ultimoRL = DateTime.Now;
+            // 1) Franja de abajo al centro: ahí dice "ORO III / DIVISIÓN II" solo al terminar una partida con rango
+            var franja = Zona(pant, 0.38, 0.80, 0.64, 0.95);
+            List<Palabra> pr;
+            using (var b = Capturar(franja)) pr = Ocr(b, franja, pant);
+            if (pr == null) return;
+            int rango, div;
+            if (!InterpretarRango(pr, out rango, out div)) { yaLeido = false; return; }
+            if (yaLeido || DateTime.Now < reintento) return;
+            // 2) La tabla de puntos y tu nombre (abajo a la izquierda)
+            var tabla = Zona(pant, 0.22, 0.15, 0.86, 0.66);
+            var zonaNombre = Zona(pant, 0.02, 0.88, 0.26, 0.97);
+            List<Palabra> pt, pn; Bitmap bt = null;
+            try
+            {
+                bt = Capturar(tabla); pt = Ocr(bt, tabla, pant);
+                using (var bn = Capturar(zonaNombre)) pn = Ocr(bn, zonaNombre, pant);
+                if (pt == null) return;
+                var res = Interpretar(pt, pn ?? new List<Palabra>(), rango, div, (x, y) => ColorEn(bt, tabla, pant, x, y));
+                if (res == null) { reintento = DateTime.Now.AddSeconds(10); return; }
+                Guardar(res);
+                yaLeido = true;
+            }
+            finally { if (bt != null) bt.Dispose(); }
+        }
+        catch (Exception e) { Registro.Error("Leer el rango de Rocket League", e); }
+        finally { Interlocked.Exchange(ref ocupado, 0); }
+    }
+
+    static bool RocketAdelante(out Rectangle pant)
+    {
+        pant = Rectangle.Empty;
+        IntPtr h = GetForegroundWindow(); if (h == IntPtr.Zero) return false;
+        uint pid; GetWindowThreadProcessId(h, out pid);
+        try
+        {
+            using (var p = System.Diagnostics.Process.GetProcessById((int)pid))
+                if (!p.ProcessName.StartsWith("RocketLeague", StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        catch { return false; }
+        pant = System.Windows.Forms.Screen.FromHandle(h).Bounds;
+        return pant.Width > 0;
+    }
+
+    static Rectangle Zona(Rectangle p, double x1, double y1, double x2, double y2)
+    { return Rectangle.FromLTRB(p.X + (int)(p.Width * x1), p.Y + (int)(p.Height * y1), p.X + (int)(p.Width * x2), p.Y + (int)(p.Height * y2)); }
+
+    static Bitmap Capturar(Rectangle z)
+    {
+        var b = new Bitmap(z.Width, z.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        using (var g = Graphics.FromImage(b)) g.CopyFromScreen(z.Location, Point.Empty, z.Size);
+        return b;
+    }
+
+    static Color ColorEn(Bitmap b, Rectangle z, Rectangle pant, float fx, float fy)
+    {
+        int x = (int)(pant.X + fx * pant.Width) - z.X, y = (int)(pant.Y + fy * pant.Height) - z.Y;
+        if (x < 0 || y < 0 || x >= b.Width || y >= b.Height) return Color.Black;
+        return b.GetPixel(x, y);
+    }
+
+    // ---- Lector de texto de Windows (un PowerShell escondido que queda abierto mientras jugás) ----
+    const string ScriptOcr = @"
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+try {
+Add-Type -AssemblyName System.Runtime.WindowsRuntime
+$null = [Windows.Storage.StorageFile, Windows.Storage, ContentType=WindowsRuntime]
+$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]
+$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics, ContentType=WindowsRuntime]
+try { $null = [Windows.Globalization.Language, Windows.Globalization, ContentType=WindowsRuntime] } catch {}
+$at = ([System.WindowsRuntimeSystemExtensions].GetMethods() | ? { $_.Name -eq 'AsTask' -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1' })[0]
+function Await($t, $tipo) { $n = $at.MakeGenericMethod($tipo).Invoke($null, @($t)); $n.Wait(-1) | Out-Null; $n.Result }
+$eng = $null
+foreach ($l in 'es-ES','es-MX','es-419','en-US') { try { $lang = New-Object Windows.Globalization.Language $l; if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($lang)) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang); if ($eng -ne $null) { break } } } catch {} }
+if ($eng -eq $null) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
+if ($eng -eq $null) { 'SINMOTOR'; exit }
+'LISTO'
+while ($true) {
+  $ruta = [Console]::In.ReadLine()
+  if ($ruta -eq $null -or $ruta -eq 'SALIR') { break }
+  try {
+    $f = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($ruta)) ([Windows.Storage.StorageFile])
+    $s = Await ($f.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])
+    $d = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($s)) ([Windows.Graphics.Imaging.BitmapDecoder])
+    $b = Await ($d.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])
+    $r = Await ($eng.RecognizeAsync($b)) ([Windows.Media.Ocr.OcrResult])
+    foreach ($ln in $r.Lines) { foreach ($w in $ln.Words) { $q = $w.BoundingRect; 'P|' + [int]$q.X + '|' + [int]$q.Y + '|' + [int]$q.Width + '|' + [int]$q.Height + '|' + $w.Text } }
+    $b.Dispose(); $s.Dispose()
+  } catch { 'ERR|' + $_ }
+  'FIN'
+}
+} catch { 'ERROR ' + $_ }
+";
+
+    static bool AbrirOcr()
+    {
+        if (ps != null && !ps.HasExited) return true;
+        CerrarOcr();
+        if (DateTime.Now < noAbrirHasta) return false;
+        noAbrirHasta = DateTime.Now.AddMinutes(3);   // si falla, no reintenta enseguida
+        string cod = Convert.ToBase64String(Encoding.Unicode.GetBytes(ScriptOcr));
+        var psi = new System.Diagnostics.ProcessStartInfo("powershell.exe", "-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + cod)
+        {
+            CreateNoWindow = true, UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardInput = true, RedirectStandardError = true,
+            StandardOutputEncoding = Encoding.UTF8, WindowStyle = System.Diagnostics.ProcessWindowStyle.Hidden
+        };
+        ps = System.Diagnostics.Process.Start(psi);
+        ps.ErrorDataReceived += (s, e) => { };
+        ps.BeginErrorReadLine();
+        psIn = ps.StandardInput; psIn.AutoFlush = true; psOut = ps.StandardOutput;
+        string primera = LeerLinea(20000);
+        if (primera == null || !primera.StartsWith("LISTO"))
+        {
+            if (primera != null && primera.StartsWith("SINMOTOR")) sinMotor = true;
+            Registro.Error("Lector de texto de Windows", new Exception(primera ?? "no respondió"));
+            CerrarOcr(); return false;
+        }
+        noAbrirHasta = DateTime.MinValue;
+        return true;
+    }
+
+    static string LeerLinea(int ms)
+    {
+        var t = psOut.ReadLineAsync();
+        return t.Wait(ms) ? t.Result : null;
+    }
+
+    static void CerrarOcr()
+    {
+        var p = ps; ps = null;
+        if (p == null) return;
+        try { if (!p.HasExited) { try { psIn.WriteLine("SALIR"); } catch { } if (!p.WaitForExit(800)) p.Kill(); } } catch { }
+        try { p.Dispose(); } catch { }
+    }
+
+    // Agranda la imagen al doble (lee mejor la letra chica) y devuelve las palabras con su lugar en la pantalla (0 a 1)
+    static List<Palabra> Ocr(Bitmap b, Rectangle z, Rectangle pant)
+    {
+        if (!AbrirOcr()) return null;
+        using (var g2 = new Bitmap(b.Width * 2, b.Height * 2))
+        {
+            using (var g = Graphics.FromImage(g2)) { g.InterpolationMode = InterpolationMode.HighQualityBicubic; g.DrawImage(b, 0, 0, g2.Width, g2.Height); }
+            using (var gris = Preparar(g2)) gris.Save(Temp, System.Drawing.Imaging.ImageFormat.Png);
+        }
+        psIn.WriteLine(Temp);
+        var l = new List<Palabra>();
+        while (true)
+        {
+            string s = LeerLinea(15000);
+            if (s == null) { CerrarOcr(); return null; }
+            if (s == "FIN") break;
+            if (!s.StartsWith("P|")) continue;
+            var p = s.Split('|');
+            if (p.Length < 6) continue;
+            float x = float.Parse(p[1]) / 2, y = float.Parse(p[2]) / 2, w = float.Parse(p[3]) / 2, h = float.Parse(p[4]) / 2;
+            l.Add(new Palabra { X = (z.X - pant.X + x) / pant.Width, Y = (z.Y - pant.Y + y) / pant.Height, W = w / pant.Width, H = h / pant.Height, T = string.Join("|", p, 5, p.Length - 5) });
+        }
+        return l;
+    }
+
+    // Letras claras sobre fondo oscuro de color → letras negras sobre blanco (el lector lee mucho mejor)
+    public static Bitmap Preparar(Bitmap b)
+    {
+        var r = new Bitmap(b.Width, b.Height, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        var rect = new Rectangle(0, 0, b.Width, b.Height);
+        var db = b.LockBits(rect, System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        var dr = r.LockBits(rect, System.Drawing.Imaging.ImageLockMode.WriteOnly, System.Drawing.Imaging.PixelFormat.Format24bppRgb);
+        var px = new byte[db.Stride * b.Height];
+        Marshal.Copy(db.Scan0, px, 0, px.Length);
+        for (int y = 0; y < b.Height; y++)
+            for (int x = 0; x < b.Width; x++)
+            {
+                int i = y * db.Stride + x * 3;
+                int mx = Math.Max(px[i], Math.Max(px[i + 1], px[i + 2])), mn = Math.Min(px[i], Math.Min(px[i + 1], px[i + 2]));
+                // brillo alto y poco color = letra blanca; letra de color (verde/rojo/naranja) también cuenta
+                int v = mx - (mx - mn) / 4;
+                v = v < 110 ? 255 : v > 190 ? 0 : 255 - (v - 110) * 255 / 80;
+                px[i] = px[i + 1] = px[i + 2] = (byte)v;
+            }
+        Marshal.Copy(px, 0, dr.Scan0, px.Length);
+        b.UnlockBits(db); r.UnlockBits(dr);
+        return r;
+    }
+
+    // ---- Entender lo que se leyó ----
+    public static string Normal(string s)
+    {
+        var sb = new StringBuilder();
+        foreach (char c0 in s.ToUpperInvariant())
+        {
+            char c = c0;
+            if ("ÁÀÄÂ".IndexOf(c) >= 0) c = 'A'; else if ("ÉÈËÊ".IndexOf(c) >= 0) c = 'E'; else if ("ÍÌÏÎ".IndexOf(c) >= 0) c = 'I';
+            else if ("ÓÒÖÔØ".IndexOf(c) >= 0) c = 'O'; else if ("ÚÙÜÛ".IndexOf(c) >= 0) c = 'U';
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    static int Romano(string t)
+    {
+        var s = new StringBuilder();
+        foreach (char c in t.ToUpperInvariant()) { if ("IL1|!".IndexOf(c) >= 0) s.Append('I'); else if (c == 'V') s.Append('V'); else if (char.IsLetterOrDigit(c)) return 0; }
+        switch (s.ToString()) { case "I": return 1; case "II": return 2; case "III": return 3; case "IV": return 4; }
+        return 0;
+    }
+
+    static List<List<Palabra>> Lineas(List<Palabra> l, float tol)
+    {
+        var res = new List<List<Palabra>>();
+        foreach (var p in l.OrderBy(q => q.CY))
+        {
+            var ult = res.Count > 0 ? res[res.Count - 1] : null;
+            if (ult != null && Math.Abs(ult.Average(q => q.CY) - p.CY) < tol) ult.Add(p); else res.Add(new List<Palabra> { p });
+        }
+        foreach (var r in res) r.Sort((a, b) => a.X.CompareTo(b.X));
+        return res;
+    }
+
+    static readonly string[][] Niveles = {
+        new[] { "BRONCE", "BRONZE" }, new[] { "PLATA", "SILVER" }, new[] { "ORO", "GOLD" }, new[] { "PLATINO", "PLATINUM" },
+        new[] { "DIAMANTE", "DIAMOND" }, new[] { "CAMPEON", "CHAMPION" } };
+
+    // "ORO III" + "DIVISIÓN II" → rango 9 (Oro III), división 1 (II)
+    public static bool InterpretarRango(List<Palabra> pr, out int rango, out int div)
+    {
+        rango = -1; div = -1;
+        var t = pr.Select(p => Normal(p.T)).ToList();
+        for (int i = 0; i < t.Count; i++)
+        {
+            if (t[i] == "SUPERSONIC" || t[i] == "LEYENDA") { rango = DatosCartel.RangosRL.Length - 1; div = 0; return true; }
+            bool gran = t[i] == "GRAN" || t[i] == "GRAND";
+            int k = gran ? i + 1 : i;
+            if (k >= t.Count) continue;
+            for (int n = 0; n < Niveles.Length; n++)
+                if (Array.IndexOf(Niveles[n], t[k]) >= 0 && k + 1 < t.Count)
+                {
+                    int num = Romano(t[k + 1]);
+                    if (num < 1 || num > 3) continue;
+                    if (n == 5 && gran) rango = 19 + num - 1; else rango = 1 + n * 3 + num - 1;
+                }
+            if (t[i].StartsWith("DIVISI") && i + 1 < t.Count) { int d = Romano(t[i + 1]); if (d >= 1) div = d - 1; }
+        }
+        return rango > 0 && div >= 0;
+    }
+
+    static int Similitud(string a, string b)   // 0 a 100
+    {
+        a = Limpio(a); b = Limpio(b);
+        if (a.Length == 0 || b.Length == 0) return 0;
+        var d = new int[a.Length + 1, b.Length + 1];
+        for (int i = 0; i <= a.Length; i++) d[i, 0] = i;
+        for (int j = 0; j <= b.Length; j++) d[0, j] = j;
+        for (int i = 1; i <= a.Length; i++)
+            for (int j = 1; j <= b.Length; j++)
+                d[i, j] = Math.Min(Math.Min(d[i - 1, j] + 1, d[i, j - 1] + 1), d[i - 1, j - 1] + (a[i - 1] == b[j - 1] ? 0 : 1));
+        return 100 - 100 * d[a.Length, b.Length] / Math.Max(a.Length, b.Length);
+    }
+
+    static string Limpio(string s)
+    {
+        var sb = new StringBuilder();
+        foreach (char c in Normal(s)) { char x = c == '0' ? 'O' : c == '1' || c == '|' || c == 'L' ? 'I' : c; if (char.IsLetterOrDigit(x)) sb.Append(x); }
+        return sb.ToString();
+    }
+
+    static bool EsPuntos(string s, out int v)
+    {
+        // "611" o "611i." (el ícono de al lado a veces se lee como letras)
+        v = 0; int n = 0;
+        while (n < s.Length && char.IsDigit(s[n])) n++;
+        if (n < 3 || n > 4 || s.Length - n > 3) return false;
+        for (int i = n; i < s.Length; i++) if (char.IsDigit(s[i])) return false;
+        v = int.Parse(s.Substring(0, n)); return true;
+    }
+
+    static bool EsCambio(string s, out int v, out bool conSigno)
+    {
+        v = 0; conSigno = false; s = s.Trim();
+        int signo = 1;
+        if (s.Length > 0 && "+-−–—".IndexOf(s[0]) >= 0) { conSigno = true; signo = s[0] == '+' ? 1 : -1; s = s.Substring(1); }
+        if (s.Length < 1 || s.Length > 3) return false;
+        foreach (char c in s) if (!char.IsDigit(c)) return false;
+        v = signo * int.Parse(s); return true;
+    }
+
+    // La tabla: cada fila tiene "cambio  puntos  [ícono] nombre". Tu fila es la que coincide con tu nombre.
+    public static Resultado Interpretar(List<Palabra> tabla, List<Palabra> zonaNombre, int rango, int div, Func<float, float, Color> color)
+    {
+        var filas = new List<Tuple<float, int, Palabra, Palabra>>();   // alto, puntos, palabra de puntos, palabra de cambio
+        foreach (var p in tabla)
+        {
+            int v; if (p.CX > 0.375f || !EsPuntos(p.T, out v)) continue;
+            if (filas.Any(f => Math.Abs(f.Item1 - p.CY) < 0.012f)) continue;
+            // el cambio está a la izquierda, en la misma fila
+            Palabra cam = tabla.Where(q => q != p && q.CX < p.X && Math.Abs(q.CY - p.CY) < 0.012f).OrderByDescending(q => q.X).FirstOrDefault();
+            filas.Add(Tuple.Create(p.CY, v, p, cam));
+        }
+        if (filas.Count == 0) return null;
+
+        // Tu nombre: lo que dice abajo a la izquierda (o el que ya aprendimos)
+        var nombres = Lineas(zonaNombre, 0.01f).Select(l => string.Join(" ", l.Select(q => q.T))).Where(s => Limpio(s).Length >= 3).ToList();
+        string aprendido = AppBandeja.LeerTexto("RL_Nombre", "");
+        if (aprendido.Length > 0) nombres.Add(aprendido);
+        if (nombres.Count == 0) return null;
+
+        int mejor = -1, mejorSim = 0; string mejorNombre = null;
+        for (int i = 0; i < filas.Count; i++)
+        {
+            float y = filas[i].Item1;
+            // el nombre va un poco más arriba que los puntos; abajo está el título (ej. "TODA UNA ESTRELLA")
+            var pal = tabla.Where(q => q.CX > 0.40f && q.CX < 0.62f && q.CY > y - 0.024f && q.CY < y + 0.003f).OrderBy(q => q.X).ToList();
+            string fila = string.Join(" ", pal.Select(q => q.T));
+            foreach (var n in nombres)
+            {
+                int s = Math.Max(Similitud(fila, n), pal.Count > 1 ? Similitud(pal[pal.Count - 1].T, n) : 0);
+                if (s > mejorSim) { mejorSim = s; mejor = i; mejorNombre = fila; }
+            }
+        }
+        if (mejor < 0 || mejorSim < 60) return null;
+
+        var res = new Resultado { Rango = rango, Div = div, Puntos = filas[mejor].Item2 };
+        int n2 = filas.Count;
+        res.Modo = n2 <= 2 ? 0 : n2 <= 4 ? 1 : n2 <= 6 ? 2 : -1;
+        var c = filas[mejor].Item4;
+        int cv; bool signo;
+        if (c != null && EsCambio(c.T, out cv, out signo))
+        {
+            if (!signo)
+            {
+                // sin signo: el color dice si subió (verde) o bajó (rojo)
+                int rr = 0, gg = 0, k = 0;
+                for (float fx = c.X; fx < c.X + c.W; fx += c.W / 6) { var col = color(fx, c.CY); if (col.R + col.G > 200) { rr += col.R; gg += col.G; k++; } }
+                if (k > 0 && rr > gg + 40 * k) cv = -Math.Abs(cv);
+            }
+            res.Cambio = cv;
+        }
+        if (mejorSim >= 75 && mejorNombre != null) AppBandeja.GuardarTexto("RL_Nombre", mejorNombre);
+        return res;
+    }
+
+    static void Guardar(Resultado r)
+    {
+        int m = r.Modo >= 0 ? r.Modo : DatosCartel.ModoRL;
+        AppBandeja.GuardarInt("RL_Modo", m);
+        AppBandeja.GuardarInt("RL_Rango_" + m, r.Rango);
+        AppBandeja.GuardarInt("RL_Div_" + m, r.Div);
+        AppBandeja.GuardarInt("RL_Pts_" + m, r.Puntos);
+        AppBandeja.GuardarInt("RL_Cambio_" + m, r.Cambio == int.MinValue ? 0 : r.Cambio);
+        DatosCartel.Aprender(m, r.Rango, r.Div, r.Puntos);
+        UltimaLectura = DateTime.Now;
+    }
 }
 // ---- Lectura del control por HID (sin drivers ni programas extra) ----
 static class DualSense
