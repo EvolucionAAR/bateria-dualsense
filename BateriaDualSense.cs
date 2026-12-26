@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.1.3.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.4.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -644,9 +644,10 @@ class AppBandeja : ApplicationContext
         microfono.Tick += (s, e) => RevisarMicrofono();
         RevisarModoMicrofono();
 
-        // Buscar actualizaciones: a los 30 s de abrir y después una vez por día
+        // Buscar actualizaciones: a los 30 s de abrir y después cada 20 minutos
         var actualiz = new System.Windows.Forms.Timer { Interval = 30000 };
-        actualiz.Tick += (s, e) => { actualiz.Interval = 24 * 3600 * 1000; BuscarActualizacion(false); };
+        actualiz.Tick += (s, e) => { actualiz.Interval = 20 * 60 * 1000; BuscarActualizacion(false); };
+        icono.BalloonTipClicked += (s, e) => { try { AbrirNovedades(); } catch { } };
         actualiz.Start();
 
         reloj.Interval = 20000;
@@ -657,13 +658,20 @@ class AppBandeja : ApplicationContext
 
     public List<Dispositivo> Ultimos { get { return ultimos; } }
 
+    string versionAvisada;
     public void BuscarActualizacion(bool manual)
     {
         if (Actualizador.Buscando) return;
         Task.Factory.StartNew(() => Actualizador.Buscar()).ContinueWith(t =>
         {
             bool hay = !t.IsFaulted && t.Result;
-            if (hay && !manual) try { AvisoFlotante.Mostrar("Hay una versión nueva", "Batería DualSense " + Actualizador.Nueva + ". Se instala desde el ícono de la barra.", 3); } catch { }
+            // Avisar una sola vez por cada versión nueva: cartel de la app y notificación de Windows
+            if (hay && !manual && Actualizador.Nueva != versionAvisada)
+            {
+                versionAvisada = Actualizador.Nueva;
+                try { AvisoFlotante.Mostrar("Hay una versión nueva", "Batería DualSense " + Actualizador.Nueva + ". Se instala desde Configuración → Datos.", 3); } catch { }
+                try { icono.ShowBalloonTip(10000, "Batería DualSense " + Actualizador.Nueva, "Hay una versión nueva. Tocá acá para verla e instalarla.", ToolTipIcon.Info); } catch { }
+            }
             if (ventana != null && !ventana.IsDisposed) ventana.Invalidate();
         }, hiloUI);
     }
@@ -6792,7 +6800,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.1.3";
+    public const string Version = "3.1.4";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6956,9 +6964,15 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Aviso de versión nueva: cartel de la app y notificación de Windows.",
+            "Busca versiones nuevas cada 20 minutos (antes, una vez por día).",
+            "Rocket League: avisa si el juego está en pantalla completa exclusiva.",
+            "Rocket League: guarda un registro para encontrar problemas de lectura."
+        },
         new[] {
             "Al abrir el programa se abre la ventana (al prender la PC, no).",
             "Si ya estaba abierto y lo abrís otra vez, la ventana pasa adelante.",
@@ -7530,7 +7544,41 @@ static class LectorRL
 
     public static bool Encendido { get { return DatosCartel.Activo("CF_RL") && AppBandeja.LeerInt("RL_Auto", 1) == 1; } }
 
-    public static void Iniciar() { if (reloj == null) reloj = new System.Threading.Timer(_ => Tick(), null, 4000, 2000); }
+    static SynchronizationContext ui;
+    public static void Iniciar() { ui = SynchronizationContext.Current; if (reloj == null) reloj = new System.Threading.Timer(_ => Tick(), null, 4000, 2000); }
+
+    // ---- Diario de lo que hace (para saber por qué no leyó algo) ----
+    static readonly string Carpeta = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BateriaDualSense");
+    static string ultimoDiario;
+    static void Diario(string t)
+    {
+        try
+        {
+            if (t == ultimoDiario) return; ultimoDiario = t;
+            Directory.CreateDirectory(Carpeta);
+            string f = Path.Combine(Carpeta, "rocket league.txt");
+            var fi = new FileInfo(f); if (fi.Exists && fi.Length > 150000) File.Delete(f);
+            File.AppendAllText(f, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + "  " + t + Environment.NewLine);
+        }
+        catch { }
+    }
+    static DateTime ultimaFoto = DateTime.MinValue;
+    static void GuardarFoto(Bitmap b, string nombre)
+    {
+        try { Directory.CreateDirectory(Carpeta); b.Save(Path.Combine(Carpeta, nombre), System.Drawing.Imaging.ImageFormat.Png); } catch { }
+    }
+    static int Brillo(Bitmap b)
+    {
+        long s = 0; int n = 0;
+        for (int y = 0; y < b.Height; y += 4) for (int x = 0; x < b.Width; x += 4) { var c = b.GetPixel(x, y); s += c.R + c.G + c.B; n++; }
+        return n == 0 ? 0 : (int)(s / (3 * n));
+    }
+    static int negras; static bool avisoNegro;
+    static void Avisar(string titulo, string texto)
+    {
+        var u = ui; if (u == null) return;
+        u.Post(_ => { try { AvisoFlotante.Mostrar(titulo, texto, 0); } catch { } }, null);
+    }
     public static void Detener() { try { if (reloj != null) reloj.Dispose(); } catch { } reloj = null; CerrarOcr(); }
 
     static void Tick()
@@ -7541,17 +7589,27 @@ static class LectorRL
             Rectangle pant;
             if (!Encendido || sinMotor || !RocketAdelante(out pant))
             {
+                if (sinMotor) Diario("No hay lector de texto de Windows disponible");
                 if (ps != null && (DateTime.Now - ultimoRL).TotalSeconds > 90) CerrarOcr();
                 return;
             }
+            if ((DateTime.Now - ultimoRL).TotalSeconds > 60) Diario("Rocket League adelante, pantalla " + pant.Width + "x" + pant.Height);
             ultimoRL = DateTime.Now;
             // 1) Franja de abajo al centro: ahí dice "ORO III / DIVISIÓN II" solo al terminar una partida con rango
             var franja = Zona(pant, 0.38, 0.80, 0.64, 0.95);
             List<Palabra> pr;
-            using (var b = Capturar(franja)) pr = Ocr(b, franja, pant);
-            if (pr == null) return;
+            using (var b = Capturar(franja))
+            {
+                // Pantalla completa exclusiva: Windows no deja copiarla y sale negra
+                if (Brillo(b) < 3) { if (++negras == 15 && !avisoNegro) { avisoNegro = true; Diario("La captura sale negra (pantalla completa exclusiva)"); Avisar("Rocket League", "Para leer tus puntos, poné el juego en Pantalla completa sin bordes (Opciones → Video)."); } }
+                else negras = 0;
+                if ((DateTime.Now - ultimaFoto).TotalSeconds > 10) { ultimaFoto = DateTime.Now; GuardarFoto(b, "rl franja.png"); }
+                pr = Ocr(b, franja, pant);
+            }
+            if (pr == null) { Diario("El lector de texto no respondió"); return; }
             int rango, div;
-            if (!InterpretarRango(pr, out rango, out div)) { yaLeido = false; return; }
+            string leido = string.Join(" ", pr.Select(q => q.T));
+            if (!InterpretarRango(pr, out rango, out div)) { if (leido.Length > 0) Diario("Abajo dice: " + leido); yaLeido = false; return; }
             if (yaLeido || DateTime.Now < reintento) return;
             // 2) La tabla de puntos y tu nombre (abajo a la izquierda)
             var tabla = Zona(pant, 0.22, 0.15, 0.86, 0.66);
@@ -7559,17 +7617,23 @@ static class LectorRL
             List<Palabra> pt, pn; Bitmap bt = null;
             try
             {
-                bt = Capturar(tabla); pt = Ocr(bt, tabla, pant);
+                Diario("Pantalla final: " + leido);
+                bt = Capturar(tabla); GuardarFoto(bt, "rl tabla.png"); pt = Ocr(bt, tabla, pant);
                 using (var bn = Capturar(zonaNombre)) pn = Ocr(bn, zonaNombre, pant);
                 if (pt == null) return;
                 var res = Interpretar(pt, pn ?? new List<Palabra>(), rango, div, (x, y) => ColorEn(bt, tabla, pant, x, y));
-                if (res == null) { reintento = DateTime.Now.AddSeconds(10); return; }
+                if (res == null)
+                {
+                    Diario("No encontré tu fila. Tabla: " + string.Join(" ", pt.Select(q => q.T)) + " | Nombre: " + string.Join(" ", (pn ?? new List<Palabra>()).Select(q => q.T)));
+                    reintento = DateTime.Now.AddSeconds(10); return;
+                }
+                Diario("Leído: modo " + res.Modo + ", " + DatosCartel.RangosRL[res.Rango] + " div " + (res.Div + 1) + ", puntos " + res.Puntos + ", cambio " + res.Cambio);
                 Guardar(res);
                 yaLeido = true;
             }
             finally { if (bt != null) bt.Dispose(); }
         }
-        catch (Exception e) { Registro.Error("Leer el rango de Rocket League", e); }
+        catch (Exception e) { Diario("Error: " + e.Message); Registro.Error("Leer el rango de Rocket League", e); }
         finally { Interlocked.Exchange(ref ocupado, 0); }
     }
 
@@ -7620,7 +7684,7 @@ $eng = $null
 foreach ($l in 'es-ES','es-MX','es-419','en-US') { try { $lang = New-Object Windows.Globalization.Language $l; if ([Windows.Media.Ocr.OcrEngine]::IsLanguageSupported($lang)) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang); if ($eng -ne $null) { break } } } catch {} }
 if ($eng -eq $null) { $eng = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages() }
 if ($eng -eq $null) { 'SINMOTOR'; exit }
-'LISTO'
+'LISTO ' + $eng.RecognizerLanguage.LanguageTag
 while ($true) {
   $ruta = [Console]::In.ReadLine()
   if ($ruta -eq $null -or $ruta -eq 'SALIR') { break }
@@ -7662,6 +7726,7 @@ while ($true) {
             CerrarOcr(); return false;
         }
         noAbrirHasta = DateTime.MinValue;
+        Diario("Lector de texto listo (" + primera.Trim() + ")");
         return true;
     }
 
@@ -7770,7 +7835,7 @@ while ($true) {
     public static bool InterpretarRango(List<Palabra> pr, out int rango, out int div)
     {
         rango = -1; div = -1;
-        var t = pr.Select(p => Normal(p.T)).ToList();
+        var t = pr.Select(p => Normal(p.T).Replace('0', 'O').Trim('.', ',', ':', '-')).ToList();
         for (int i = 0; i < t.Count; i++)
         {
             if (t[i] == "SUPERSONIC" || t[i] == "LEYENDA") { rango = DatosCartel.RangosRL.Length - 1; div = 0; return true; }
