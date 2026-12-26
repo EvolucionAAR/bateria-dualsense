@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.1.4.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.5.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -6800,7 +6800,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.1.4";
+    public const string Version = "3.1.5";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6964,9 +6964,15 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Rocket League: reconoce también la pantalla de \"Nivel actual\".",
+            "Rocket League: entiende \"DIVISIÓN\" aunque se lea medio mal.",
+            "Rocket League: apenas ve tu rango, busca la tabla cada segundo.",
+            "Arreglado: Gran Campeón se leía como Campeón."
+        },
         new[] {
             "Aviso de versión nueva: cartel de la app y notificación de Windows.",
             "Busca versiones nuevas cada 20 minutos (antes, una vez por día).",
@@ -7622,13 +7628,14 @@ static class LectorRL
                 using (var bn = Capturar(zonaNombre)) pn = Ocr(bn, zonaNombre, pant);
                 if (pt == null) return;
                 var res = Interpretar(pt, pn ?? new List<Palabra>(), rango, div, (x, y) => ColorEn(bt, tabla, pant, x, y));
+                if (res == null && pt.Count < 6) { Diario("Todavía no está la tabla de puntos"); reintento = DateTime.Now.AddSeconds(1); return; }
                 if (res == null)
                 {
                     Diario("No encontré tu fila. Tabla: " + string.Join(" ", pt.Select(q => q.T)) + " | Nombre: " + string.Join(" ", (pn ?? new List<Palabra>()).Select(q => q.T)));
-                    reintento = DateTime.Now.AddSeconds(10); return;
+                    reintento = DateTime.Now.AddSeconds(4); return;
                 }
-                Diario("Leído: modo " + res.Modo + ", " + DatosCartel.RangosRL[res.Rango] + " div " + (res.Div + 1) + ", puntos " + res.Puntos + ", cambio " + res.Cambio);
                 Guardar(res);
+                Diario("Leído: modo " + res.Modo + ", " + DatosCartel.RangosRL[res.Rango] + " div " + (res.Div + 1) + ", puntos " + res.Puntos + ", cambio " + res.Cambio);
                 yaLeido = true;
             }
             finally { if (bt != null) bt.Dispose(); }
@@ -7842,6 +7849,7 @@ while ($true) {
             bool gran = t[i] == "GRAN" || t[i] == "GRAND";
             int k = gran ? i + 1 : i;
             if (k >= t.Count) continue;
+            if (!gran && i > 0 && (t[i - 1] == "GRAN" || t[i - 1] == "GRAND")) continue;   // ya se leyó como Gran Campeón
             for (int n = 0; n < Niveles.Length; n++)
                 if (Array.IndexOf(Niveles[n], t[k]) >= 0 && k + 1 < t.Count)
                 {
@@ -7849,9 +7857,11 @@ while ($true) {
                     if (num < 1 || num > 3) continue;
                     if (n == 5 && gran) rango = 19 + num - 1; else rango = 1 + n * 3 + num - 1;
                 }
-            if (t[i].StartsWith("DIVISI") && i + 1 < t.Count) { int d = Romano(t[i + 1]); if (d >= 1) div = d - 1; }
+            // "DIVISIÓN" a veces se lee mal ("OIVISICN", "CI\"ISICN"): alcanza con que se parezca
+            if (i + 1 < t.Count && (t[i].StartsWith("DIVISI") || (t[i].Length >= 6 && Similitud(t[i], "DIVISION") >= 50)))
+            { int d = Romano(t[i + 1]); if (d >= 1) div = d - 1; }
         }
-        return rango > 0 && div >= 0;
+        return rango > 0;   // la división puede no leerse: se usa la que ya estaba
     }
 
     static int Similitud(string a, string b)   // 0 a 100
@@ -7954,7 +7964,10 @@ while ($true) {
         int m = r.Modo >= 0 ? r.Modo : DatosCartel.ModoRL;
         AppBandeja.GuardarInt("RL_Modo", m);
         AppBandeja.GuardarInt("RL_Rango_" + m, r.Rango);
-        AppBandeja.GuardarInt("RL_Div_" + m, r.Div);
+        int div = r.Div;
+        if (div < 0) div = DatosCartel.RangoRL(m) == r.Rango ? DatosCartel.DivRL(m) : 0;   // no se leyó: queda la que estaba
+        r.Div = div;
+        AppBandeja.GuardarInt("RL_Div_" + m, div);
         AppBandeja.GuardarInt("RL_Pts_" + m, r.Puntos);
         AppBandeja.GuardarInt("RL_Cambio_" + m, r.Cambio == int.MinValue ? 0 : r.Cambio);
         DatosCartel.Aprender(m, r.Rango, r.Div, r.Puntos);
