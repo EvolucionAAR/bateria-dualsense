@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.0.8.0")]
+[assembly: System.Reflection.AssemblyVersion("3.0.9.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -1699,12 +1699,37 @@ static class DatosCartel
     public static readonly Opcion[][] Opciones =
     {
         new[] { new Opcion("Hora", "CF_Hora", 1), new Opcion("Fecha", "CF_Fecha", 0), new Opcion("Tiempo restante", "CF_Restante", 0), new Opcion("Otros aparatos", "CF_Otros", 0) },
-        new[] { new Opcion("Este juego hoy", "CF_Juego", 0), new Opcion("Total de hoy", "CF_TotalHoy", 0), new Opcion("Cronómetro", "CF_Crono", 0), new Opcion("Próxima pausa", "CF_Pausa", 0) },
+        new[] { new Opcion("Este juego", "CF_Juego", 0), new Opcion("Total hoy", "CF_TotalHoy", 0), new Opcion("Cronómetro", "CF_Crono", 0), new Opcion("Próxima pausa", "CF_Pausa", 0), new Opcion("Rango RL", "CF_RL", 0) },
         new[] { new Opcion("Clima", "CF_Clima", 0), new Opcion("Dólar", "CF_Dolar", 0), new Opcion("Acción", "CF_Accion", 0), new Opcion("Bitcoin", "CF_Btc", 0) },
         new[] { new Opcion("CPU y RAM", "CF_PC", 0), new Opcion("Temperatura", "CF_Temp", 0), new Opcion("Ping", "CF_Ping", 0), new Opcion("Descarga", "CF_Red", 0), new Opcion("Notebook", "CF_Notebook", 0) },
     };
 
     public static readonly string[] TiposDolar = { "Blue", "Oficial", "MEP" };
+
+    // ---- Rango de Rocket League (se elige a mano: el juego no deja que otros programas lo lean) ----
+    public static readonly string[] ModosRL = { "1v1", "2v2", "3v3" };
+    public static readonly string[] RangosRL = { "Sin rango",
+        "Bronce I", "Bronce II", "Bronce III", "Plata I", "Plata II", "Plata III", "Oro I", "Oro II", "Oro III",
+        "Platino I", "Platino II", "Platino III", "Diamante I", "Diamante II", "Diamante III",
+        "Campeón I", "Campeón II", "Campeón III", "Gran Campeón I", "Gran Campeón II", "Gran Campeón III", "Supersonic Legend" };
+    public static readonly string[] DivisionesRL = { "Div. I", "Div. II", "Div. III", "Div. IV" };
+    public const string IcTrofeo = "\uF091";
+    // Color de cada nivel: bronce, plata, oro, platino, diamante, campeón, gran campeón, SSL
+    public static Color ColorRango(int r)
+    {
+        if (r <= 0) return Color.FromArgb(150, 160, 180);
+        if (r <= 3) return Color.FromArgb(205, 127, 50);
+        if (r <= 6) return Color.FromArgb(195, 200, 210);
+        if (r <= 9) return Color.FromArgb(255, 200, 60);
+        if (r <= 12) return Color.FromArgb(70, 210, 225);
+        if (r <= 15) return Color.FromArgb(80, 140, 255);
+        if (r <= 18) return Color.FromArgb(175, 100, 240);
+        if (r <= 21) return Color.FromArgb(240, 70, 70);
+        return Color.FromArgb(255, 255, 255);
+    }
+    public static int ModoRL { get { return Math.Max(0, Math.Min(2, AppBandeja.LeerInt("RL_Modo", 1))); } }
+    public static int RangoRL(int modo) { return Math.Max(0, Math.Min(RangosRL.Length - 1, AppBandeja.LeerInt("RL_Rango_" + modo, 0))); }
+    public static int DivRL(int modo) { return Math.Max(0, Math.Min(3, AppBandeja.LeerInt("RL_Div_" + modo, 0))); }
     static readonly string[] RutasDolar = { "blue", "oficial", "bolsa" };
     public static readonly string[] Acciones = { "SPY", "AAPL", "MELI", "NVDA", "TSLA", "KO" };
 
@@ -1957,6 +1982,7 @@ static class DatosCartel
         public string Etiqueta, Valor, Sub;
         public int ColorSub;         // 0 normal, 1 verde (sube), 2 rojo (baja)
         public string IconoExtra, ValorExtra;   // hora + clima: ícono y temperatura a la derecha
+        public Color ColorIcono = Color.Empty;  // si tiene, el ícono usa este color (ej. el del rango)
     }
 
     // Íconos (Font Awesome, incluida dentro del programa)
@@ -2034,6 +2060,12 @@ static class DatosCartel
             if (Activo("CF_Juego") && j != null) add(1, IcJuego, j.Nombre ?? exe, Tiempo(j.Hoy), "hoy", 0);
             if (Activo("CF_TotalHoy")) { int t = 0; foreach (var x in Juegos.Lista.Values) t += x.Hoy; add(1, IcTotal, "Jugado hoy", Tiempo(t), "en total", 0); }
             if (Activo("CF_Crono") && hayJuego) add(1, IcCrono, "Partida", Cronometro(), null, 0);
+            if (Activo("CF_RL"))
+            {
+                int m = ModoRL, r = RangoRL(m);
+                l.Add(new Ficha { Grupo = 1, Icono = IcTrofeo, Etiqueta = "Rango " + ModosRL[m], Valor = RangosRL[r],
+                    Sub = r == 0 || r == RangosRL.Length - 1 ? null : DivisionesRL[DivRL(m)], ColorIcono = ColorRango(r) });
+            }
             if (Activo("CF_Pausa"))
             {
                 if (AppBandeja.MinutosPausa() <= 0) add(1, IcPausa, "Próxima pausa", "Apagada", null, 0);
@@ -2126,6 +2158,7 @@ class Interfaz
         new[] { "Widgets sobre el juego", "2", "bateria sobre el juego cartel fijo widgets hora clima dolar accion bitcoin cpu ram ping overlay" },
         new[] { "Atajo Ctrl+Alt+B: mostrar u ocultar", "2", "teclado atajo cartel fijo overlay" },
         new[] { "Estilo", "2", "widgets tarjetas cristal pildoras lista" },
+        new[] { "Rango RL: modo", "2", "rocket league rango ranked diamante campeon" },
         new[] { "Tema", "3", "oscuro claro color apariencia playstation" },
         new[] { "Animación de carga", "3", "energia aura liquido combo" },
         new[] { "Modo noche: luz del control tenue", "3", "noche horario brillo luz" },
@@ -3003,7 +3036,7 @@ class Interfaz
         }
     }
 
-    const int AltoGrupoCartel = 62, AltoOpcionesCartel = 14 + 5 * 42;
+    const int AltoGrupoCartel = 62, AltoOpcionesCartel = 14 + 6 * 42;
     int AltoDatosCartel { get { return 62 + DatosCartel.Grupos.Length * AltoGrupoCartel; } }
 
     int AltoAtajos { get { return 64 + 72 + (PerfilEditando < 0 ? 4 * 34 + 8 : 0) + 6; } }
@@ -3041,8 +3074,51 @@ class Interfaz
         FilaChips(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), "Acción", DatosCartel.Acciones,
             Math.Max(0, Math.Min(DatosCartel.Acciones.Length - 1, AppBandeja.LeerInt("CF_AccionCual", 0))), op => { AppBandeja.GuardarInt("CF_AccionCual", op); DatosCartel.Refrescar(); if (AlCambiar != null) AlCambiar(); });
         oy += 42;
-        Texto(g, "Clima", FMenu, CTexto, new Rectangle(ro.X + 20, oy, 150, 32), false);
-        Texto(g, (DatosCartel.Ciudad ?? "Tu ciudad") + " (se detecta sola por internet)", FMenu, CGris, new Rectangle(ro.X + 20 + 150, oy, ro.Width - 190, 32), false);
+        // Rango de Rocket League: el modo que se muestra y el rango de ese modo (cada modo guarda el suyo)
+        int modo = DatosCartel.ModoRL;
+        FilaChips(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), "Rango RL: modo", DatosCartel.ModosRL, modo,
+            op => { AppBandeja.GuardarInt("RL_Modo", op); if (AlCambiar != null) AlCambiar(); });
+        oy += 42;
+        FilaRango(g, new Rectangle(ro.X + 20, oy, ro.Width - 40, 32), modo);
+    }
+
+    // "‹ Diamante II ›" con el trofeo del color del rango, y la división al lado
+    void FilaRango(Graphics g, Rectangle r, int modo)
+    {
+        int rango = DatosCartel.RangoRL(modo), div = DatosCartel.DivRL(modo), total = DatosCartel.RangosRL.Length;
+        Texto(g, "Tu rango en " + DatosCartel.ModosRL[modo], FMenu, CTexto, new Rectangle(r.X, r.Y, 150, r.Height), false);
+        int x0 = r.X + 150;
+        bool conDiv = rango > 0 && rango < total - 1;
+        int anchoSel = conDiv ? 200 : r.Right - x0;
+        var sel = new Rectangle(x0, r.Y, anchoSel, r.Height);
+        using (var path = Dibujo.Redondeado(sel, Redondez(sel)))
+        {
+            using (var b = new SolidBrush(CCaja)) g.FillPath(b, path);
+            using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+        }
+        var izq = new Rectangle(sel.X, sel.Y, 30, sel.Height); var der = new Rectangle(sel.Right - 30, sel.Y, 30, sel.Height);
+        Texto(g, "‹", FNombre, izq.Contains(Mouse) ? CTexto : CGris, izq, true);
+        Texto(g, "›", FNombre, der.Contains(Mouse) ? CTexto : CGris, der, true);
+        Iconos.Dibujar(g, DatosCartel.IcTrofeo, 13, DatosCartel.ColorRango(rango), new RectangleF(sel.X + 32, sel.Y, 18, sel.Height));
+        Texto(g, DatosCartel.RangosRL[rango], FSub, CTexto, new Rectangle(sel.X + 54, sel.Y, sel.Width - 54 - 30, sel.Height), false);
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(izq, () => { AppBandeja.GuardarInt("RL_Rango_" + modo, (rango - 1 + total) % total); if (AlCambiar != null) AlCambiar(); }));
+        Zonas.Add(new KeyValuePair<Rectangle, Action>(der, () => { AppBandeja.GuardarInt("RL_Rango_" + modo, (rango + 1) % total); if (AlCambiar != null) AlCambiar(); }));
+        if (!conDiv) return;
+        // División: I a IV
+        int gap = 6, xd = sel.Right + 10, wd = (r.Right - xd - gap * 3) / 4;
+        for (int i = 0; i < 4; i++)
+        {
+            var b = new Rectangle(xd + i * (wd + gap), r.Y, i == 3 ? r.Right - (xd + 3 * (wd + gap)) : wd, r.Height);
+            bool s = i == div, h = b.Contains(Mouse);
+            using (var path = Dibujo.Redondeado(b, Redondez(b)))
+            {
+                using (var br = new SolidBrush(s ? CAzul : h ? CSel : CCaja)) g.FillPath(br, path);
+                if (!s) using (var p = new Pen(CBordeBoton)) g.DrawPath(p, path);
+            }
+            Texto(g, new[] { "I", "II", "III", "IV" }[i], FSub, s ? Color.White : CTexto, b, true);
+            int ii = i;
+            Zonas.Add(new KeyValuePair<Rectangle, Action>(b, () => { AppBandeja.GuardarInt("RL_Div_" + modo, ii); if (AlCambiar != null) AlCambiar(); }));
+        }
     }
 
     public int VersionNotas;   // qué versión se está mirando en Novedades
@@ -5710,7 +5786,7 @@ static class Widgets
                 bool sola = (i == fichas.Count - 1 && col == 0);
                 float x = 1 + col * (cw + gap);
                 var r = new RectangleF(x, y, sola ? W : cw, alto);
-                Color a = Acentos[f.Grupo];
+                Color a = f.ColorIcono.IsEmpty ? Acentos[f.Grupo] : f.ColorIcono;
                 Fondo(g, r, 14, a, false);
                 var ri = new RectangleF(r.X + 10, r.Y + 10, 26, 26);
                 using (var p = Dibujo.Redondeado(ri, 8)) using (var b = new SolidBrush(Color.FromArgb(55, a))) g.FillPath(b, p);
@@ -5759,7 +5835,7 @@ static class Widgets
             foreach (var f in fichas)
             {
                 var r = new RectangleF(1, y, W, alto);
-                Color a = Acentos[f.Grupo];
+                Color a = f.ColorIcono.IsEmpty ? Acentos[f.Grupo] : f.ColorIcono;
                 Fondo(g, r, alto / 2f, a, true);
                 var ri = new RectangleF(r.X + 7, r.Y + 7, 32, 32);
                 using (var b = new SolidBrush(Color.FromArgb(235, 20, 20, 26))) g.FillEllipse(b, ri);
@@ -5789,7 +5865,7 @@ static class Widgets
         if (controles.Count == 0) piezas.Add(Tuple.Create(DatosCartel.IcBateria(0), Color.Gray, "Sin control", (string)null, Color.Empty));
         foreach (var f in fichas)
         {
-            piezas.Add(Tuple.Create(f.Icono, Acentos[f.Grupo], f.Valor, f.ColorSub != 0 ? f.Sub : null, f.ColorSub == 1 ? Verde : Rojo));
+            piezas.Add(Tuple.Create(f.Icono, f.ColorIcono.IsEmpty ? Acentos[f.Grupo] : f.ColorIcono, f.Valor, f.ColorSub != 0 ? f.Sub : null, f.ColorSub == 1 ? Verde : Rojo));
             if (f.IconoExtra != null) piezas.Add(Tuple.Create(f.IconoExtra, Acentos[2], f.ValorExtra ?? "...", (string)null, Color.Empty));   // el clima al lado de la hora
         }
         var anchos = new List<float>();
@@ -6518,7 +6594,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.0.8";
+    public const string Version = "3.0.9";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6682,9 +6758,14 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Nuevo widget: tu rango de Rocket League, con un trofeo del color del rango.",
+            "Se elige en Configuración → En el juego: modo (1v1, 2v2 o 3v3), rango y división.",
+            "Cada modo guarda su propio rango."
+        },
         new[] {
             "Menú de la tarjeta del control: nueva opción Al terminar de cargar.",
             "Nueva acción: apagar el control cuando se llena (por Bluetooth).",
