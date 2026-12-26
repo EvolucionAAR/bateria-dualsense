@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.1.9.0")]
+[assembly: System.Reflection.AssemblyVersion("3.2.0.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -6923,7 +6923,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.1.9";
+    public const string Version = "3.2.0";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -7087,9 +7087,15 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.1.9", "3.1.8", "3.1.7", "3.1.6", "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.2.0", "3.1.9", "3.1.8", "3.1.7", "3.1.6", "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Rocket League: lee los puntos aunque el ícono de al lado se mezcle.",
+            "Ya no cambia a 1v1 por error cuando se fueron jugadores.",
+            "Con eso la animación de puntos aparece en cada partida.",
+            "Se borró otra vez el 1v1 equivocado."
+        },
         new[] {
             "Rocket League: el modo (1v1, 2v2, 3v3) se cuenta mejor.",
             "Si no puede leer el +/−, lo calcula con la partida anterior.",
@@ -7697,9 +7703,9 @@ static class LectorRL
     public static void Iniciar()
     {
         // Una sola vez: la 3.1.5–3.1.8 a veces guardaba una partida de 2v2 como 1v1; se borra ese 1v1 equivocado
-        if (AppBandeja.LeerInt("RL_Arreglo319", 0) == 0)
+        if (AppBandeja.LeerInt("RL_Arreglo320", 0) == 0)
         {
-            AppBandeja.GuardarInt("RL_Arreglo319", 1);
+            AppBandeja.GuardarInt("RL_Arreglo320", 1);
             foreach (var k in new[] { "RL_Pts_0", "RL_Cambio_0", "RL_Cuando_0" }) AppBandeja.BorrarValor(k);
             if (AppBandeja.LeerInt("RL_Modo", 1) == 0) AppBandeja.GuardarInt("RL_Modo", 1);
         }
@@ -8041,8 +8047,9 @@ while ($true) {
         // "611" o "611i." (el ícono de al lado a veces se lee como letras)
         v = 0; int n = 0;
         while (n < s.Length && char.IsDigit(s[n])) n++;
-        if (n < 3 || n > 4 || s.Length - n > 3) return false;
-        for (int i = n; i < s.Length; i++) if (char.IsDigit(s[i])) return false;
+        // lo de después ("i.", ".1-", "ai-") es el ícono de al lado leído como letras
+        if (n < 3 || n > 4 || s.Length - n > 4) return false;
+        if (n < s.Length && char.IsDigit(s[n])) return false;
         v = int.Parse(s.Substring(0, n)); return true;
     }
 
@@ -8135,7 +8142,9 @@ while ($true) {
 
     static void Guardar(Resultado r)
     {
-        int m = r.Modo >= 0 ? r.Modo : DatosCartel.ModoRL;
+        // El modo solo cambia si se ven 2 o más jugadores en un equipo: con 1 por equipo puede ser 1v1
+        // o un 2v2 donde se fueron jugadores (sus filas apagadas no se leen). En la duda, queda el que estaba.
+        int m = r.Modo >= 1 ? r.Modo : DatosCartel.ModoRL;
         AppBandeja.GuardarInt("RL_Modo", m);
         AppBandeja.GuardarInt("RL_Rango_" + m, r.Rango);
         int div = r.Div;
