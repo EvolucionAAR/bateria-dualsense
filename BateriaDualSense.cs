@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.1.2.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.3.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -52,6 +52,7 @@ static class Registro
 static class Program
 {
     [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] static extern bool AllowSetForegroundWindow(int pid);
 
     [STAThread]
     static void Main()
@@ -63,7 +64,12 @@ static class Program
         for (int i = 0; !nuevo && actualizado && i < 40; i++) { Thread.Sleep(250); try { nuevo = m.WaitOne(0); } catch (AbandonedMutexException) { nuevo = true; } }
         using (m)
         {
-            if (!nuevo) return; // ya está abierto
+            if (!nuevo)
+            {
+                // Ya está abierta: pedirle que muestre la ventana
+                if (!actualizado) try { AllowSetForegroundWindow(-1); using (var ev = EventWaitHandle.OpenExisting("BateriaDualSense_Mostrar")) ev.Set(); } catch { }
+                return;
+            }
             Actualizador.Limpiar();
             try { SetProcessDPIAware(); } catch { }
             // Nunca mostrar el cartel de error de Windows: si algo falla, el programa sigue funcionando
@@ -72,7 +78,16 @@ static class Program
             AppDomain.CurrentDomain.UnhandledException += (s, e) => Registro.Error("General", e.ExceptionObject as Exception);
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
+            AppBandeja.CorregirInicio();
+            bool alPrender = Array.IndexOf(Environment.GetCommandLineArgs(), "--inicio") >= 0;
             var app = new AppBandeja();
+            if (!actualizado && !alPrender)
+            {
+                // La abriste vos: mostrar la ventana (al prender la PC queda solo en la barra)
+                var t0 = new System.Windows.Forms.Timer { Interval = 600 };
+                t0.Tick += (s, e) => { t0.Stop(); t0.Dispose(); try { app.AbrirVentanaPublica(); } catch (Exception ex) { Registro.Error("Abrir la ventana", ex); } };
+                t0.Start();
+            }
             if (actualizado)
             {
                 // Recién actualizado: abrir la ventana en Novedades para ver qué cambió
@@ -471,6 +486,7 @@ class AppBandeja : ApplicationContext
             if (cartel == null || cartel.IsDisposed) cartel = new CartelFijo();
             if (cartel.Visible2) cartel.Ocultar();
             else { cartel.Mostrar(ultimos); Actualizar(); }
+            GuardarInt("CF_Visible", cartel.Visible2 ? 1 : 0);   // la próxima vez que abra, quedan igual
         }
         catch { }
     }
@@ -538,7 +554,7 @@ class AppBandeja : ApplicationContext
         bool nuevo = !AtajoActivado();
         try { using (var k = Registry.CurrentUser.CreateSubKey(ClaveApp)) k.SetValue("Atajo", nuevo ? 1 : 0); } catch { }
         if (escucha != null) escucha.ActivarAtajo(nuevo);
-        if (!nuevo && cartel != null && !cartel.IsDisposed) cartel.Ocultar();
+        if (!nuevo && cartel != null && !cartel.IsDisposed) { cartel.Ocultar(); GuardarInt("CF_Visible", 0); }
     }
     readonly System.Windows.Forms.Timer espera = new System.Windows.Forms.Timer { Interval = 900 }; // espera que Windows termine de instalar el aparato
     bool pendiente;
@@ -586,6 +602,25 @@ class AppBandeja : ApplicationContext
 
         // El menú es un control de Windows Forms: a partir de acá existe el contexto de la interfaz.
         hiloUI = TaskScheduler.FromCurrentSynchronizationContext();
+
+        // Si los widgets estaban visibles cuando se cerró la app, volver a mostrarlos
+        if (LeerInt("CF_Visible", 0) == 1)
+        {
+            var tw = new System.Windows.Forms.Timer { Interval = 2500 };
+            tw.Tick += (s, e) => { tw.Stop(); tw.Dispose(); try { if (!CartelVisible) AlternarCartel(); } catch (Exception ex) { Registro.Error("Mostrar los widgets al abrir", ex); } };
+            tw.Start();
+        }
+        // Si la abrís otra vez (doble clic en el programa) estando ya abierta, se muestra la ventana
+        var hiloMostrar = new Thread(() =>
+        {
+            try
+            {
+                using (var ev = new EventWaitHandle(false, EventResetMode.AutoReset, "BateriaDualSense_Mostrar"))
+                    while (true) { ev.WaitOne(); var h = hiloUI; Task.Factory.StartNew(() => { try { AbrirVentana(); } catch { } }, CancellationToken.None, TaskCreationOptions.None, h); }
+            }
+            catch { }
+        }) { IsBackground = true };
+        hiloMostrar.Start();
 
         ConfigurarPrimeraVez();
 
@@ -718,6 +753,8 @@ class AppBandeja : ApplicationContext
         }
         if (ventana.WindowState == FormWindowState.Minimized) ventana.WindowState = FormWindowState.Normal;
         ventana.Centrar();
+        // Traerla adelante de todo (aunque la app esté en segundo plano)
+        ventana.TopMost = true; ventana.TopMost = false;
         ventana.Activate();
     }
 
@@ -1256,6 +1293,13 @@ class AppBandeja : ApplicationContext
         catch { }
     }
 
+    // Las versiones viejas guardaban el inicio sin "--inicio": se corrige para que al prender la PC no abra la ventana
+    public static void CorregirInicio()
+    {
+        try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveRun, true)) { var v = k == null ? null : k.GetValue(NombreRun) as string; if (v != null && !v.Contains("--inicio")) k.SetValue(NombreRun, "\"" + Application.ExecutablePath + "\" --inicio"); } }
+        catch { }
+    }
+
     public static bool InicioActivado()
     {
         try { using (var k = Registry.CurrentUser.OpenSubKey(ClaveRun)) return k != null && k.GetValue(NombreRun) != null; }
@@ -1266,7 +1310,7 @@ class AppBandeja : ApplicationContext
     {
         using (var k = Registry.CurrentUser.CreateSubKey(ClaveRun))
         {
-            if (si) k.SetValue(NombreRun, "\"" + Application.ExecutablePath + "\"");
+            if (si) k.SetValue(NombreRun, "\"" + Application.ExecutablePath + "\" --inicio");   // al prender la PC: queda en la barra
             else k.DeleteValue(NombreRun, false);
         }
     }
@@ -6748,7 +6792,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.1.2";
+    public const string Version = "3.1.3";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6912,24 +6956,29 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
         new[] {
-            "Arreglado: en pantallas bajitas el panel rápido mostraba los textos corridos de los íconos."
+            "Al abrir el programa se abre la ventana (al prender la PC, no).",
+            "Si ya estaba abierto y lo abrís otra vez, la ventana pasa adelante.",
+            "Si los widgets estaban visibles al cerrar, vuelven a aparecer."
         },
         new[] {
-            "Arreglado: el panel rápido se iba subiendo solo en pantallas bajitas. Ahora se achica para entrar entero.",
-            "Panel rápido: nueva opción \"Rango de Rocket League\" dentro de Widgets sobre el juego."
+            "Arreglado: textos corridos en el panel rápido achicado."
         },
         new[] {
-            "Rocket League: al terminar cada partida con rango, la app lee sola tus puntos, tu rango y la división.",
-            "El widget muestra tus puntos, lo que ganaste o perdiste y cuánto te falta para subir.",
-            "Si alguna vez lee mal, corregí los puntos en Configuración → En el juego."
+            "Arreglado: el panel rápido se iba subiendo solo.",
+            "Panel rápido: nueva opción Rango de Rocket League en los widgets."
         },
         new[] {
-            "Nuevo widget: tu rango de Rocket League, con un trofeo del color del rango.",
-            "Se elige en Configuración → En el juego: modo (1v1, 2v2 o 3v3), rango y división.",
+            "Rocket League: lee sola tus puntos y tu rango al terminar la partida.",
+            "El widget muestra tus puntos, el +/− y cuánto falta para subir.",
+            "Si lee mal, corregí los puntos en Configuración → En el juego."
+        },
+        new[] {
+            "Nuevo widget: tu rango de Rocket League, con trofeo del color del rango.",
+            "Se elige en En el juego: modo (1v1, 2v2 o 3v3), rango y división.",
             "Cada modo guarda su propio rango."
         },
         new[] {
