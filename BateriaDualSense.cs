@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.1.5.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.6.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -2172,7 +2172,7 @@ static class DatosCartel
                 hayJuego = Juegos.EsJuegoPosible(exe);
                 if (hayJuego) Juegos.Lista.TryGetValue(exe, out j);
             }
-            if (Activo("CF_Juego") && j != null) add(1, IcJuego, j.Nombre ?? exe, Tiempo(j.Hoy), "hoy", 0);
+            if (Activo("CF_Juego") && j != null) { string nj = j.Nombre ?? exe; int pa = nj.IndexOf(" ("); if (pa > 0) nj = nj.Substring(0, pa); add(1, IcJuego, nj, Tiempo(j.Hoy), "hoy", 0); }   // sin "(64-bit, DX11...)"
             if (Activo("CF_TotalHoy")) { int t = 0; foreach (var x in Juegos.Lista.Values) t += x.Hoy; add(1, IcTotal, "Jugado hoy", Tiempo(t), "en total", 0); }
             if (Activo("CF_Crono") && hayJuego) add(1, IcCrono, "Partida", Cronometro(), null, 0);
             if (Activo("CF_RL"))
@@ -5603,7 +5603,10 @@ class CartelFijo : Form
         var fichas = DatosCartel.Fichas(datos);
         var extras = new List<KeyValuePair<string, string>>();
         foreach (var x in fichas) extras.Add(new KeyValuePair<string, string>(x.Etiqueta, x.Valor + (string.IsNullOrEmpty(x.Sub) ? "" : (x.ColorSub != 0 ? "  " : " · ") + x.Sub)
-            + (x.Puntos != null ? " · " + x.Puntos + (x.Cambio != 0 ? " (" + Widgets.TextoCambio(x.Cambio) + ")" : "") + (x.Nota != null ? " · " + x.Nota : "") : "")));
+            + (x.Puntos != null ? " · " + x.Puntos + (x.Cambio != 0 ? " (" + Widgets.TextoCambio(x.Cambio) + ")" : "") : "")));
+        // Rocket League: lo que falta va en una fila aparte para que no se corte
+        for (int i = fichas.Count - 1; i >= 0; i--)
+            if (fichas[i].Puntos != null && fichas[i].Nota != null) extras.Insert(i + 1, new KeyValuePair<string, string>("Para subir", fichas[i].Nota));
         var sb = new StringBuilder();
         sb.Append(estilo).Append('|');
         foreach (var d in controles) sb.Append(d.Nombre).Append(d.Porcentaje).Append(d.Cargando).Append(d.Lleno).Append(d.Restante).Append('|');
@@ -5637,7 +5640,14 @@ class CartelFijo : Form
     {
         int filas = Math.Max(1, controles.Count);
         int altoExtras = extras.Count == 0 ? 0 : 8 + extras.Count * AltoExtra;
-        int W = (int)(230 * esc), H = (int)((14 + filas * 40 + altoExtras) * esc);
+        // Ancho según lo más largo (que no se corte ningún texto), entre 230 y 400
+        float ancho = 230;
+        using (var tmp = new Bitmap(1, 1)) using (var gm = Graphics.FromImage(tmp))
+        using (var fl0 = new Font("Segoe UI", 12, FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var fv0 = new Font("Segoe UI", 12, FontStyle.Bold, GraphicsUnit.Pixel))
+            foreach (var x in extras) ancho = Math.Max(ancho, 14 + gm.MeasureString(x.Key, fl0).Width + 14 + gm.MeasureString(x.Value, fv0).Width + 16);
+        int AW = (int)Math.Ceiling(Math.Min(400, ancho));
+        int W = (int)(AW * esc), H = (int)((14 + filas * 40 + altoExtras) * esc);
         var bmp = new Bitmap(W, H, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
         using (var g = Graphics.FromImage(bmp))
         {
@@ -5645,7 +5655,7 @@ class CartelFijo : Form
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
             g.Clear(Color.Transparent);
-            using (var p = Dibujo.Redondeado(new RectangleF(0.5f, 0.5f, 229, 13 + filas * 40 + altoExtras), 10))
+            using (var p = Dibujo.Redondeado(new RectangleF(0.5f, 0.5f, AW - 1, 13 + filas * 40 + altoExtras), 10))
             {
                 using (var b = new SolidBrush(Color.FromArgb(225, 22, 22, 26))) g.FillPath(b, p);
                 using (var pen = new Pen(Color.FromArgb(90, 255, 255, 255))) g.DrawPath(pen, p);
@@ -5653,7 +5663,7 @@ class CartelFijo : Form
             using (var fn = new Font("Segoe UI", 13, FontStyle.Bold, GraphicsUnit.Pixel))
             using (var fp = new Font("Segoe UI", 15, FontStyle.Bold, GraphicsUnit.Pixel))
             {
-                DibujarExtras(g, extras, 7 + filas * 40);
+                DibujarExtras(g, extras, 7 + filas * 40, AW);
                 if (controles.Count == 0)
                 {
                     using (var b = new SolidBrush(Color.FromArgb(200, 200, 206))) g.DrawString("DualSense no conectado", fn, b, 14, 18);
@@ -5672,7 +5682,7 @@ class CartelFijo : Form
                     using (var b = new SolidBrush(Color.White)) g.DrawString(d.Nombre, fn, b, 54, y + 10);
                     string t = d.Porcentaje + "%" + (d.Cargando && !d.Lleno ? " ⚡" : "");
                     using (var sf = new StringFormat { Alignment = StringAlignment.Far })
-                    using (var b = new SolidBrush(baja ? col : Color.White)) g.DrawString(t, fp, b, new RectangleF(120, y + 8, 98, 24), sf);
+                    using (var b = new SolidBrush(baja ? col : Color.White)) g.DrawString(t, fp, b, new RectangleF(AW - 110, y + 8, 98, 24), sf);
                     y += 40;
                 }
             }
@@ -5680,10 +5690,11 @@ class CartelFijo : Form
         return bmp;
     }
 
-    static void DibujarExtras(Graphics g, List<KeyValuePair<string, string>> extras, int y)
+    static void DibujarExtras(Graphics g, List<KeyValuePair<string, string>> extras, int y, int AW)
     {
         if (extras.Count == 0) return;
-        using (var p = new Pen(Color.FromArgb(50, 255, 255, 255))) g.DrawLine(p, 14, y + 2, 216, y + 2);
+        int A = AW - 28;   // ancho útil (antes fijo en 202)
+        using (var p = new Pen(Color.FromArgb(50, 255, 255, 255))) g.DrawLine(p, 14, y + 2, 14 + A, y + 2);
         y += 8;
         using (var fl = new Font("Segoe UI", 12, FontStyle.Regular, GraphicsUnit.Pixel))
         using (var fv = new Font("Segoe UI", 12, FontStyle.Bold, GraphicsUnit.Pixel))
@@ -5694,7 +5705,7 @@ class CartelFijo : Form
             foreach (var x in extras)
             {
                 float anchoV = g.MeasureString(x.Value, fv).Width;
-                g.DrawString(x.Key, fl, gris, new RectangleF(14, y, 202 - anchoV - 8, AltoExtra), izq);
+                g.DrawString(x.Key, fl, gris, new RectangleF(14, y, A - anchoV - 8, AltoExtra), izq);
                 int corte = x.Value.IndexOf("  ");
                 if (corte > 0 && (x.Value.Contains("▲") || x.Value.Contains("▼")))
                 {
@@ -5703,10 +5714,10 @@ class CartelFijo : Form
                     bool sube = cambio.Contains("▲");
                     float anchoC = g.MeasureString(cambio, fv).Width;
                     using (var c = new SolidBrush(sube ? Color.FromArgb(63, 200, 90) : Color.FromArgb(240, 82, 82)))
-                        g.DrawString(cambio, fv, c, new RectangleF(14, y, 202, AltoExtra), der);
-                    g.DrawString(precio, fv, blanco, new RectangleF(14, y, 202 - anchoC - 4, AltoExtra), der);
+                        g.DrawString(cambio, fv, c, new RectangleF(14, y, A, AltoExtra), der);
+                    g.DrawString(precio, fv, blanco, new RectangleF(14, y, A - anchoC - 4, AltoExtra), der);
                 }
-                else g.DrawString(x.Value, fv, blanco, new RectangleF(14, y, 202, AltoExtra), der);
+                else g.DrawString(x.Value, fv, blanco, new RectangleF(14, y, A, AltoExtra), der);
                 y += AltoExtra;
             }
     }
@@ -6800,7 +6811,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.1.5";
+    public const string Version = "3.1.6";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6964,9 +6975,14 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.1.6", "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Estilo Lista: se agranda solo para que ningún texto se corte.",
+            "Rocket League: lo que falta para subir va en su propia fila.",
+            "El nombre del juego se muestra sin \"(64-bit, DX11...)\"."
+        },
         new[] {
             "Rocket League: reconoce también la pantalla de \"Nivel actual\".",
             "Rocket League: entiende \"DIVISIÓN\" aunque se lea medio mal.",
