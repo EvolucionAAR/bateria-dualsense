@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.1.1.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.2.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -6748,7 +6748,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.1.1";
+    public const string Version = "3.1.2";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -6912,9 +6912,12 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Arreglado: en pantallas bajitas el panel rápido mostraba los textos corridos de los íconos."
+        },
         new[] {
             "Arreglado: el panel rápido se iba subiendo solo en pantallas bajitas. Ahora se achica para entrar entero.",
             "Panel rápido: nueva opción \"Rango de Rocket League\" dentro de Widgets sobre el juego."
@@ -7441,7 +7444,14 @@ class PanelRapido : Form
     {
         var fl = TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding;
         fl |= derecha ? TextFormatFlags.Right : centro ? TextFormatFlags.HorizontalCenter : TextFormatFlags.Left;
-        TextRenderer.DrawText(g, s, f, r, c, fl);
+        // TextRenderer no respeta el achicado del panel: se escala a mano la letra y el lugar
+        float k = g.Transform.Elements[0];
+        if (Math.Abs(k - 1) < 0.01f) { TextRenderer.DrawText(g, s, f, r, c, fl); return; }
+        var t = g.Transform; float dx = t.Elements[4], dy = t.Elements[5];
+        var rr = new Rectangle((int)(r.X * k + dx), (int)(r.Y * k + dy), (int)Math.Ceiling(r.Width * k), (int)Math.Ceiling(r.Height * k));
+        g.ResetTransform();
+        try { using (var f2 = new Font(f.FontFamily, f.Size * k, f.Style, f.Unit)) TextRenderer.DrawText(g, s, f2, rr, c, fl); }
+        finally { g.Transform = t; t.Dispose(); }
     }
 
     protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); }
