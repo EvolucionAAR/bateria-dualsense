@@ -19,7 +19,7 @@ using Microsoft.Win32.SafeHandles;
 
 [assembly: System.Reflection.AssemblyTitle("Batería DualSense")]
 [assembly: System.Reflection.AssemblyProduct("Batería DualSense")]
-[assembly: System.Reflection.AssemblyVersion("3.1.7.0")]
+[assembly: System.Reflection.AssemblyVersion("3.1.8.0")]
 
 // ---- Registro de errores: se guarda en un archivo para poder revisarlos ----
 static class Registro
@@ -85,14 +85,14 @@ static class Program
             {
                 // La abriste vos: mostrar la ventana (al prender la PC queda solo en la barra)
                 var t0 = new System.Windows.Forms.Timer { Interval = 600 };
-                t0.Tick += (s, e) => { t0.Stop(); t0.Dispose(); try { app.AbrirVentanaPublica(); } catch (Exception ex) { Registro.Error("Abrir la ventana", ex); } };
+                t0.Tick += (s, e) => { t0.Stop(); t0.Dispose(); try { app.AbrirSinTapar(false); } catch (Exception ex) { Registro.Error("Abrir la ventana", ex); } };
                 t0.Start();
             }
             if (actualizado)
             {
                 // Recién actualizado: abrir la ventana en Novedades para ver qué cambió
                 var t = new System.Windows.Forms.Timer { Interval = 800 };
-                t.Tick += (s, e) => { t.Stop(); t.Dispose(); try { app.AbrirNovedades(); } catch (Exception ex) { Registro.Error("Abrir Novedades", ex); } };
+                t.Tick += (s, e) => { t.Stop(); t.Dispose(); try { app.AbrirSinTapar(true); } catch (Exception ex) { Registro.Error("Abrir Novedades", ex); } };
                 t.Start();
             }
             Application.Run(app);
@@ -687,6 +687,38 @@ class AppBandeja : ApplicationContext
         }, hiloUI);
     }
     public void AbrirVentanaPublica() { AbrirVentana(); }
+
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
+    // ¿Estás jugando? (un juego adelante o cualquier cosa en pantalla completa que no sea esta app)
+    public static bool EnJuego()
+    {
+        try
+        {
+            string nombre, ruta;
+            if (Juegos.EsJuegoPosible(Juegos.Adelante(out nombre, out ruta))) return true;
+            IntPtr h = GetForegroundWindow(); if (h == IntPtr.Zero) return false;
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            if (pid == (uint)System.Diagnostics.Process.GetCurrentProcess().Id) return false;
+            RECT r; if (!GetWindowRect(h, out r)) return false;
+            var m = Screen.FromHandle(h).Bounds;
+            return r.L <= m.Left && r.T <= m.Top && r.R >= m.Right && r.B >= m.Bottom;
+        }
+        catch { return false; }
+    }
+
+    // Abrir algo solo (sin que lo pidas): si estás jugando no tapa el juego, avisa con una notificación
+    public void AbrirSinTapar(bool novedades)
+    {
+        if (EnJuego())
+        {
+            try { icono.ShowBalloonTip(8000, "Batería DualSense " + Actualizador.Version, novedades ? "Se actualizó. Tocá acá para ver qué hay de nuevo." : "Ya está abierta. Tocá acá para ver la ventana.", ToolTipIcon.Info); } catch { }
+            return;
+        }
+        if (novedades) AbrirNovedades(); else AbrirVentana();
+    }
     public void AbrirNovedades() { AbrirVentana(); if (ventana != null) ventana.MostrarNovedades(); }
 
     // ---- Panel rápido (Create + Options) ----
@@ -6891,7 +6923,7 @@ class CuentaRegresiva : Form
 // ---- Actualizaciones automáticas desde GitHub ----
 static class Actualizador
 {
-    public const string Version = "3.1.7";
+    public const string Version = "3.1.8";
     public const string Repo = "EvolucionAAR/bateria-dualsense";
     public static string Nueva, UrlNueva, Estado = "";
     public static bool Buscando, Descargando;
@@ -7055,9 +7087,13 @@ static class Cargas
 // ---- Novedades de cada versión (se muestran en Configuración → Datos) ----
 static class Novedades
 {
-    public static readonly string[] Versiones = { "3.1.7", "3.1.6", "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
+    public static readonly string[] Versiones = { "3.1.8", "3.1.7", "3.1.6", "3.1.5", "3.1.4", "3.1.3", "3.1.2", "3.1.1", "3.1.0", "3.0.9", "3.0.8", "3.0.7", "3.0.6", "3.0.5", "3.0.4", "3.0.3", "3.0.2", "3.0.1", "3.0.0", "2.9.6", "2.9.5", "2.9.4", "2.9.3", "2.9.2", "2.9.1", "2.9.0", "2.8.1", "2.8.0" };
     public static readonly string[][] Notas =
     {
+        new[] {
+            "Si estás jugando, la ventana no se abre sola encima del juego.",
+            "En su lugar llega una notificación: tocándola se abre."
+        },
         new[] {
             "Rocket League: animación al ganar o perder puntos.",
             "El número cuenta hasta el nuevo y sube el +/− en verde o rojo.",
